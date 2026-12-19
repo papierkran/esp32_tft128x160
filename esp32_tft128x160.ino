@@ -33,8 +33,8 @@ String wifiSsid = "";
 String wifiPassword = "";
 
 // 按钮
-#define BTN_UP    32
-#define BTN_DOWN  33
+#define BTN_UP    32   // K1：菜单下移 / 游戏右移
+#define BTN_DOWN  33   // K2：菜单上移 / 游戏左移
 #define BTN_OK    34
 #define BTN_BACK  35
 #define TFT_BLK   22
@@ -1396,7 +1396,7 @@ void drawTetrisScreen() {
   drawCN(68, 26, "得分", UI_LABEL, TFT_BLACK);
   drawCN(68, 44, "行数", UI_LABEL, TFT_BLACK);
   drawCN(68, 62, "下一个", UI_LABEL, TFT_BLACK);
-  drawCompactCN(70, 88, "K1左K2右K4退", UI_LABEL, TFT_BLACK);
+  drawCompactCN(70, 88, "K1右K2左K4退", UI_LABEL, TFT_BLACK);
   drawCompactCN(71, 106, "K3转 长按落", UI_LABEL, TFT_BLACK);
 }
 
@@ -1549,8 +1549,8 @@ void startTetris() {
 
 void handleGameInput() {
   unsigned long now = millis();
-  bool left = pollTetrisKey(BTN_UP, tetrisKeyLeft, now);
-  bool right = pollTetrisKey(BTN_DOWN, tetrisKeyRight, now);
+  bool left = pollTetrisKey(BTN_DOWN, tetrisKeyLeft, now);    // K2 左移
+  bool right = pollTetrisKey(BTN_UP, tetrisKeyRight, now);   // K1 右移
   bool ok = pollTetrisKey(BTN_OK, tetrisKeyRot, now);
   bool back = pollTetrisKey(BTN_BACK, tetrisKeyBack, now);
 
@@ -1794,7 +1794,7 @@ void loop() {
 
 // ========== 按钮处理 ==========
 void handleButtons() {
-  // K1 上
+  // K1：菜单下移 / 天气下一个城市 / 游戏右移
   if (digitalRead(BTN_UP) == LOW) {
     delay(50);
     if (digitalRead(BTN_UP) == LOW) {
@@ -1805,14 +1805,14 @@ void handleButtons() {
         Serial.println("[Backlight] Restored");
       }
       lastActivityTime = millis();
-      Serial.println("[Button] K1 UP pressed");
+      Serial.println("[Button] K1 pressed");
       if (currentState == STATE_MENU) {
-        menuIndex = (menuIndex - 1 + menuCount) % menuCount;
+        menuIndex = (menuIndex + 1) % menuCount;
         Serial.print("[Menu] Index: ");
         Serial.println(menuIndex);
         showMenu();
       } else if (currentState == STATE_WEATHER) {
-        currentCity = (currentCity - 1 + cityCount) % cityCount;
+        currentCity = (currentCity + 1) % cityCount;
         Serial.print("[Weather] City: ");
         Serial.println(userCities[currentCity]);
         showWeather();
@@ -1821,7 +1821,7 @@ void handleButtons() {
     }
   }
 
-  // K2 下
+  // K2：菜单上移 / 天气上一个城市 / 游戏左移
   if (digitalRead(BTN_DOWN) == LOW) {
     delay(50);
     if (digitalRead(BTN_DOWN) == LOW) {
@@ -1832,14 +1832,14 @@ void handleButtons() {
         Serial.println("[Backlight] Restored");
       }
       lastActivityTime = millis();
-      Serial.println("[Button] K2 DOWN pressed");
+      Serial.println("[Button] K2 pressed");
       if (currentState == STATE_MENU) {
-        menuIndex = (menuIndex + 1) % menuCount;
+        menuIndex = (menuIndex - 1 + menuCount) % menuCount;
         Serial.print("[Menu] Index: ");
         Serial.println(menuIndex);
         showMenu();
       } else if (currentState == STATE_WEATHER) {
-        currentCity = (currentCity + 1) % cityCount;
+        currentCity = (currentCity - 1 + cityCount) % cityCount;
         Serial.print("[Weather] City: ");
         Serial.println(userCities[currentCity]);
         showWeather();
