@@ -4,6 +4,7 @@
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
 #include <Preferences.h>
+#include <esp_system.h>
 #include <time.h>
 #include "cn_font.h"
 
@@ -51,12 +52,13 @@ enum AppState {
   STATE_WEATHER,
   STATE_WIFI_INFO,
   STATE_AP_CONFIG,
-  STATE_CITY_HOTSPOT  // 城市选择热点模式
+  STATE_CITY_HOTSPOT, // 城市选择热点模式
+  STATE_GAME          // 俄罗斯方块小游戏
 };
 
 AppState currentState = STATE_MENU;
 int menuIndex = 0;
-const int menuCount = 3;
+const int menuCount = 4;
 
 // 可选城市列表
 const char* allCities[] = {
@@ -125,7 +127,16 @@ const int BRIGHTNESS_LOW = 30;
 bool isDimmed = false;
 
 // 菜单项
-const char* menuItems[] = {"天气", "WiFi信息", "WiFi配网"};
+const char* menuItems[] = {"天气", "WiFi信息", "WiFi配网", "俄罗斯方块"};
+
+// 游戏按键消抖 / 连发状态（结构体放在首个函数之前，供 Arduino 自动生成函数原型使用）
+struct GameKey {
+  bool stable;
+  bool candidate;
+  unsigned long candidateAt;
+  bool prev;
+  unsigned long nextRepeat;
+};
 
 // ========== 中文16x16绘制（支持缩放） ==========
 void drawCN(int x, int y, const char* str, uint16_t fg, uint16_t bg, int scale = 1) {
@@ -860,18 +871,19 @@ void showMenu() {
   drawPageHeader("菜单");
 
   for (int i = 0; i < menuCount; i++) {
-    int y = 28 + i * 29;
+    // 4 项菜单：19px 高卡片 + 2px 间距，从 y=26 排到 y=107，底部留给操作提示
+    int y = 26 + i * 21;
     bool selected = (i == menuIndex);
     uint16_t bg = selected ? UI_SELECT : UI_CARD;
     uint16_t border = selected ? UI_ACCENT : UI_GRID;
     uint16_t fg = selected ? UI_TEMP : TFT_WHITE;
 
-    drawCardFrame(6, y, 148, 22, bg, border, 5);
+    drawCardFrame(6, y, 148, 19, bg, border, 4);
     if (selected) {
-      tft.fillRect(12, y + 5, 3, 12, UI_TITLE);
+      tft.fillRect(12, y + 4, 3, 11, UI_TITLE);
     }
     int tx = (160 - textWidthCN(menuItems[i], 1)) / 2;
-    drawCN(tx, y + 3, menuItems[i], fg, bg, 1);
+    drawCN(tx, y + 2, menuItems[i], fg, bg, 1);
   }
 
   drawFooterHint("K1/K2选择  K3确定");
@@ -1179,6 +1191,390 @@ void showCityHotspotPage() {
   drawHotspotPage("城市选择", "ESP32-City", "http://" + WiFi.softAPIP().toString() + "/cities");
 }
 
+// ========== 俄罗斯方块小游戏 ==========
+const int TETRIS_W = 10;
+const int TETRIS_H = 20;
+const int TETRIS_FX = 2;       // 场地左上角 x
+const int TETRIS_FY = 4;       // 场地左上角 y
+const int TETRIS_CELL = 6;     // 每格步进（5px 方块 + 1px 网格线）
+const int TETRIS_BLOCK = 5;    // 方块像素大小
+
+// 4x4 位图，bit = row*4+col，每个方块 4 个旋转状态
+const uint16_t TETRIS_SHAPES[7][4] = {
+  {0x00F0, 0x4444, 0x0F00, 0x2222}, // I
+  {0x0066, 0x0066, 0x0066, 0x0066}, // O
+  {0x0072, 0x0262, 0x0270, 0x0232}, // T
+  {0x0036, 0x0231, 0x0036, 0x0231}, // S
+  {0x0063, 0x0132, 0x0063, 0x0132}, // Z
+  {0x0071, 0x0226, 0x0470, 0x0322}, // J
+  {0x0074, 0x0622, 0x0170, 0x0223}  // L
+};
+
+const uint16_t TETRIS_COLORS[8] = {
+  TFT_BLACK,
+  UI_RGB(0, 210, 255),    // I 青色
+  UI_RGB(255, 205, 60),   // O 黄色
+  UI_RGB(185, 120, 255),  // T 紫色
+  UI_RGB(90, 230, 150),   // S 绿色
+  UI_RGB(255, 95, 95),    // Z 红色
+  UI_RGB(90, 150, 255),   // J 蓝色
+  UI_RGB(255, 165, 80)    // L 橙色
+};
+
+uint8_t tetrisBoard[TETRIS_H][TETRIS_W];
+int tetrisPiece = 0;
+int tetrisNext = 0;
+int tetrisRot = 0;
+int tetrisX = 3;
+int tetrisY = 0;
+int tetrisLines = 0;
+int tetrisLevel = 1;
+unsigned long tetrisScore = 0;
+unsigned long tetrisLastDrop = 0;
+bool tetrisGameOver = false;
+
+GameKey tetrisKeyLeft = {false, false, 0, false, 0};
+GameKey tetrisKeyRight = {false, false, 0, false, 0};
+GameKey tetrisKeyRot = {false, false, 0, false, 0};
+GameKey tetrisKeyBack = {false, false, 0, false, 0};
+
+GameKey newGameKey() {
+  GameKey k = {false, false, 0, false, 0};
+  return k;
+}
+
+void resetTetrisKeys() {
+  tetrisKeyLeft = newGameKey();
+  tetrisKeyRight = newGameKey();
+  tetrisKeyRot = newGameKey();
+  tetrisKeyBack = newGameKey();
+}
+
+bool pollTetrisKey(int pin, GameKey &k, unsigned long now) {
+  bool raw = (digitalRead(pin) == LOW);
+  if (raw != k.candidate) {
+    k.candidate = raw;
+    k.candidateAt = now;
+  }
+  if (k.candidate != k.stable && now - k.candidateAt >= 25) {
+    k.stable = k.candidate;
+  }
+  return k.stable;
+}
+
+bool tetrisCollides(uint16_t mask, int px, int py) {
+  for (int r = 0; r < 4; r++) {
+    for (int c = 0; c < 4; c++) {
+      if (mask & (1u << (r * 4 + c))) {
+        int bx = px + c;
+        int by = py + r;
+        if (bx < 0 || bx >= TETRIS_W || by < 0 || by >= TETRIS_H) return true;
+        if (tetrisBoard[by][bx] != 0) return true;
+      }
+    }
+  }
+  return false;
+}
+
+void drawTetrisField() {
+  for (int r = 0; r < TETRIS_H; r++) {
+    for (int c = 0; c < TETRIS_W; c++) {
+      uint16_t color = tetrisBoard[r][c] ? TETRIS_COLORS[tetrisBoard[r][c]] : TFT_BLACK;
+      tft.fillRect(TETRIS_FX + c * TETRIS_CELL, TETRIS_FY + r * TETRIS_CELL,
+                   TETRIS_BLOCK, TETRIS_BLOCK, color);
+    }
+  }
+  if (tetrisGameOver) return;
+
+  uint16_t mask = TETRIS_SHAPES[tetrisPiece][tetrisRot];
+  uint16_t color = TETRIS_COLORS[tetrisPiece + 1];
+  for (int r = 0; r < 4; r++) {
+    for (int c = 0; c < 4; c++) {
+      if (mask & (1u << (r * 4 + c))) {
+        int bx = tetrisX + c;
+        int by = tetrisY + r;
+        if (bx >= 0 && bx < TETRIS_W && by >= 0 && by < TETRIS_H) {
+          tft.fillRect(TETRIS_FX + bx * TETRIS_CELL, TETRIS_FY + by * TETRIS_CELL,
+                       TETRIS_BLOCK, TETRIS_BLOCK, color);
+        }
+      }
+    }
+  }
+}
+
+void drawTetrisStats() {
+  // 得分
+  String s = String(tetrisScore);
+  tft.fillRect(100, 26, 57, 16, TFT_BLACK);
+  tft.setTextColor(UI_TEMP, TFT_BLACK);
+  if (s.length() <= 4) {
+    tft.setTextSize(2);
+    tft.setCursor(156 - (int)s.length() * 12, 26);
+  } else {
+    tft.setTextSize(1);
+    tft.setCursor(156 - (int)s.length() * 6, 30);
+  }
+  tft.print(s);
+
+  // 行数
+  String l = String(tetrisLines);
+  tft.fillRect(102, 44, 55, 16, TFT_BLACK);
+  tft.setTextColor(UI_VALUE, TFT_BLACK);
+  tft.setTextSize(2);
+  tft.setCursor(156 - (int)l.length() * 12, 44);
+  tft.print(l);
+
+  // 下一个方块预览（在 4x4 预览框内居中）
+  tft.fillRect(128, 60, 28, 26, TFT_BLACK);
+  uint16_t mask = TETRIS_SHAPES[tetrisNext][0];
+  uint16_t color = TETRIS_COLORS[tetrisNext + 1];
+  int minR = 4, maxR = -1, minC = 4, maxC = -1;
+  for (int r = 0; r < 4; r++) {
+    for (int c = 0; c < 4; c++) {
+      if (mask & (1u << (r * 4 + c))) {
+        if (r < minR) minR = r;
+        if (r > maxR) maxR = r;
+        if (c < minC) minC = c;
+        if (c > maxC) maxC = c;
+      }
+    }
+  }
+  if (maxR >= minR) {
+    int offR = (4 - (maxR - minR + 1)) / 2 - minR;
+    int offC = (4 - (maxC - minC + 1)) / 2 - minC;
+    for (int r = 0; r < 4; r++) {
+      for (int c = 0; c < 4; c++) {
+        if (mask & (1u << (r * 4 + c))) {
+          int rr = r + offR;
+          int cc = c + offC;
+          tft.fillRect(130 + cc * 5, 62 + rr * 5, 4, 4, color);
+        }
+      }
+    }
+  }
+}
+
+void drawTetrisScreen() {
+  tft.fillScreen(TFT_BLACK);
+
+  // 场地网格底色 + 外框
+  tft.fillRect(TETRIS_FX, TETRIS_FY, 60, 120, UI_GRID);
+  tft.drawRect(TETRIS_FX - 1, TETRIS_FY - 1, 62, 122, UI_ACCENT);
+
+  // 右侧信息栏
+  drawCN(72, 4, "俄罗斯方块", UI_TITLE, TFT_BLACK, 1);
+  tft.drawFastHLine(66, 22, 92, UI_ACCENT);
+  drawCN(68, 26, "得分", UI_LABEL, TFT_BLACK);
+  drawCN(68, 44, "行数", UI_LABEL, TFT_BLACK);
+  drawCN(68, 62, "下一个", UI_LABEL, TFT_BLACK);
+  drawCN(76, 88, "K1左 K2右", UI_LABEL, TFT_BLACK);
+  drawCN(76, 106, "K3转 K4退", UI_LABEL, TFT_BLACK);
+}
+
+void drawTetrisGameOver() {
+  tft.fillScreen(TFT_BLACK);
+  drawPageHeader("俄罗斯方块");
+  drawCenteredCN(38, "游戏结束", TFT_RED, TFT_BLACK, 2);
+  String scoreText = String("得分 ") + String(tetrisScore);
+  drawCenteredCN(80, scoreText.c_str(), UI_TEMP, TFT_BLACK, 1);
+  drawCenteredCN(104, "K3重开 K4返回", UI_LABEL, TFT_BLACK, 1);
+}
+
+void tetrisSpawn() {
+  tetrisPiece = tetrisNext;
+  tetrisNext = (int)(esp_random() % 7);
+  tetrisRot = 0;
+  tetrisX = 3;
+  tetrisY = 0;
+  tetrisLastDrop = millis();
+
+  if (tetrisCollides(TETRIS_SHAPES[tetrisPiece][0], tetrisX, tetrisY)) {
+    tetrisGameOver = true;
+    drawTetrisGameOver();
+    return;
+  }
+  drawTetrisStats();
+  drawTetrisField();
+}
+
+void tetrisLockPiece() {
+  uint16_t mask = TETRIS_SHAPES[tetrisPiece][tetrisRot];
+  for (int r = 0; r < 4; r++) {
+    for (int c = 0; c < 4; c++) {
+      if (mask & (1u << (r * 4 + c))) {
+        int bx = tetrisX + c;
+        int by = tetrisY + r;
+        if (bx >= 0 && bx < TETRIS_W && by >= 0 && by < TETRIS_H) {
+          tetrisBoard[by][bx] = (uint8_t)(tetrisPiece + 1);
+        }
+      }
+    }
+  }
+
+  int cleared = 0;
+  for (int r = TETRIS_H - 1; r >= 0; r--) {
+    bool full = true;
+    for (int c = 0; c < TETRIS_W; c++) {
+      if (tetrisBoard[r][c] == 0) {
+        full = false;
+        break;
+      }
+    }
+    if (full) {
+      cleared++;
+      for (int rr = r; rr > 0; rr--) {
+        memcpy(tetrisBoard[rr], tetrisBoard[rr - 1], TETRIS_W);
+      }
+      memset(tetrisBoard[0], 0, TETRIS_W);
+      r++;  // 当前行已换成上一行，重新检查
+    }
+  }
+
+  if (cleared > 0) {
+    int base = 100;
+    if (cleared == 2) base = 300;
+    else if (cleared == 3) base = 500;
+    else if (cleared >= 4) base = 800;
+    tetrisScore += (unsigned long)base * (unsigned long)tetrisLevel;
+    tetrisLines += cleared;
+    int newLevel = 1 + tetrisLines / 5;
+    if (newLevel > tetrisLevel) tetrisLevel = newLevel;
+  }
+
+  tetrisSpawn();
+}
+
+unsigned long tetrisDropInterval() {
+  int lv = tetrisLevel;
+  if (lv > 11) lv = 11;
+  return (unsigned long)(650 - (lv - 1) * 55);
+}
+
+void tetrisMove(int dx) {
+  if (tetrisGameOver) return;
+  if (!tetrisCollides(TETRIS_SHAPES[tetrisPiece][tetrisRot], tetrisX + dx, tetrisY)) {
+    tetrisX += dx;
+    drawTetrisField();
+  }
+}
+
+void tetrisRotate() {
+  if (tetrisGameOver) return;
+  int nr = (tetrisRot + 1) % 4;
+  uint16_t mask = TETRIS_SHAPES[tetrisPiece][nr];
+  static const int kicks[6][2] = {{0, 0}, {-1, 0}, {1, 0}, {-2, 0}, {2, 0}, {0, -1}};
+  for (int i = 0; i < 6; i++) {
+    int nx = tetrisX + kicks[i][0];
+    int ny = tetrisY + kicks[i][1];
+    if (!tetrisCollides(mask, nx, ny)) {
+      tetrisRot = nr;
+      tetrisX = nx;
+      tetrisY = ny;
+      drawTetrisField();
+      return;
+    }
+  }
+}
+
+void updateTetris() {
+  if (currentState != STATE_GAME || tetrisGameOver) return;
+  unsigned long now = millis();
+  if (now - tetrisLastDrop < tetrisDropInterval()) return;
+  tetrisLastDrop = now;
+  uint16_t mask = TETRIS_SHAPES[tetrisPiece][tetrisRot];
+  if (!tetrisCollides(mask, tetrisX, tetrisY + 1)) {
+    tetrisY++;
+    drawTetrisField();
+  } else {
+    tetrisLockPiece();
+  }
+}
+
+void startTetris() {
+  currentState = STATE_GAME;
+  memset(tetrisBoard, 0, sizeof(tetrisBoard));
+  tetrisScore = 0;
+  tetrisLines = 0;
+  tetrisLevel = 1;
+  tetrisRot = 0;
+  tetrisX = 3;
+  tetrisY = 0;
+  tetrisGameOver = false;
+  tetrisNext = (int)(esp_random() % 7);
+  tetrisLastDrop = millis();
+  drawTetrisScreen();
+  tetrisSpawn();
+}
+
+void handleGameInput() {
+  unsigned long now = millis();
+  bool left = pollTetrisKey(BTN_UP, tetrisKeyLeft, now);
+  bool right = pollTetrisKey(BTN_DOWN, tetrisKeyRight, now);
+  bool ok = pollTetrisKey(BTN_OK, tetrisKeyRot, now);
+  bool back = pollTetrisKey(BTN_BACK, tetrisKeyBack, now);
+
+  bool leftPressed = left && !tetrisKeyLeft.prev;
+  bool rightPressed = right && !tetrisKeyRight.prev;
+  bool okPressed = ok && !tetrisKeyRot.prev;
+  bool backPressed = back && !tetrisKeyBack.prev;
+
+  if (left || right || ok || back) {
+    if (isDimmed) {
+      ledcWrite(TFT_BLK, BRIGHTNESS_HIGH);
+      isDimmed = false;
+      Serial.println("[Backlight] Restored");
+    }
+    lastActivityTime = millis();
+  }
+
+  if (backPressed) {
+    // 等松手后再回菜单，避免菜单把长按 K4 误判成重启
+    while (digitalRead(BTN_BACK) == LOW) delay(10);
+    resetTetrisKeys();
+    currentState = STATE_MENU;
+    Serial.println("[Game] Back to menu");
+    showMenu();
+    return;
+  }
+
+  if (tetrisGameOver) {
+    if (okPressed) {
+      Serial.println("[Game] Restart");
+      startTetris();
+    }
+    tetrisKeyLeft.prev = left;
+    tetrisKeyRight.prev = right;
+    tetrisKeyRot.prev = ok;
+    tetrisKeyBack.prev = back;
+    return;
+  }
+
+  if (leftPressed) {
+    tetrisMove(-1);
+    tetrisKeyLeft.nextRepeat = now + 220;
+  } else if (left && now >= tetrisKeyLeft.nextRepeat) {
+    tetrisMove(-1);
+    tetrisKeyLeft.nextRepeat = now + 110;
+  }
+
+  if (rightPressed) {
+    tetrisMove(1);
+    tetrisKeyRight.nextRepeat = now + 220;
+  } else if (right && now >= tetrisKeyRight.nextRepeat) {
+    tetrisMove(1);
+    tetrisKeyRight.nextRepeat = now + 110;
+  }
+
+  if (okPressed) {
+    tetrisRotate();
+  }
+
+  tetrisKeyLeft.prev = left;
+  tetrisKeyRight.prev = right;
+  tetrisKeyRot.prev = ok;
+  tetrisKeyBack.prev = back;
+}
+
 // ========== setup ==========
 void setup() {
   Serial.begin(115200);
@@ -1268,7 +1664,13 @@ void loop() {
     Serial.println("[LED] Off after 5 minutes");
   }
 
-  handleButtons();
+  if (currentState == STATE_GAME) {
+    handleGameInput();
+    if (currentState == STATE_GAME) updateTetris();
+    delay(5);
+  } else {
+    handleButtons();
+  }
 
   if (currentState == STATE_AP_CONFIG || currentState == STATE_CITY_HOTSPOT) {
     handleClient();
@@ -1451,6 +1853,10 @@ void handleButtons() {
           currentState = STATE_AP_CONFIG;
           startAPConfig();
           showAPConfigPage();
+        } else if (menuIndex == 3) {
+          Serial.println("[Menu] Enter Tetris");
+          resetTetrisKeys();
+          startTetris();
         }
       }
       while (digitalRead(BTN_OK) == LOW) delay(10);
