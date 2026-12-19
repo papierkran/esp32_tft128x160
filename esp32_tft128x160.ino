@@ -393,6 +393,63 @@ String clipTextCN(const String &s, int maxWidth, int scale = 1) {
   return out;
 }
 
+// 16px 高数值文本宽度（ASCII 用 2 倍默认字体 12px，中文 16px）
+int valueWidth16(const String &s) {
+  int w = 0;
+  for (size_t i = 0; i < s.length();) {
+    uint8_t c = (uint8_t)s[i];
+    if (c < 0x80) { w += 12; i++; }
+    else if ((c & 0xE0) == 0xC0) { w += 16; i += 2; }
+    else if ((c & 0xF0) == 0xE0) { w += 16; i += 3; }
+    else i++;
+  }
+  return w;
+}
+
+String clipValue16(const String &s, int maxWidth) {
+  String out = "";
+  int w = 0;
+  for (size_t i = 0; i < s.length();) {
+    uint8_t c = (uint8_t)s[i];
+    size_t len = 1;
+    int cw = 12;
+    if (c >= 0x80) {
+      if ((c & 0xE0) == 0xC0) { len = 2; cw = 16; }
+      else if ((c & 0xF0) == 0xE0) { len = 3; cw = 16; }
+      else { i++; continue; }
+    }
+    if (i + len > s.length() || w + cw > maxWidth) break;
+    out += s.substring(i, i + len);
+    w += cw;
+    i += len;
+  }
+  return out;
+}
+
+// 绘制 16px 高混合文本：ASCII 用 2 倍默认字体，中文用 1 倍点阵字库
+void drawValue16(int x, int y, const String &s, uint16_t fg, uint16_t bg) {
+  for (size_t i = 0; i < s.length();) {
+    uint8_t c = (uint8_t)s[i];
+    if (c < 0x80) {
+      tft.drawChar(x, y, c, fg, bg, 2);
+      x += 12;
+      i++;
+    } else if ((c & 0xE0) == 0xC0 && i + 1 < s.length()) {
+      String ch = s.substring(i, i + 2);
+      drawCN(x, y, ch.c_str(), fg, bg, 1);
+      x += 16;
+      i += 2;
+    } else if ((c & 0xF0) == 0xE0 && i + 2 < s.length()) {
+      String ch = s.substring(i, i + 3);
+      drawCN(x, y, ch.c_str(), fg, bg, 1);
+      x += 16;
+      i += 3;
+    } else {
+      i++;
+    }
+  }
+}
+
 // 天气描述按类型着色，方便一眼分辨晴雨雪雾
 uint16_t weatherTextColor(const String &w) {
   if (w.indexOf("雷") >= 0) return UI_WARN;
@@ -838,31 +895,27 @@ void showWeather() {
     return;
   }
 
-  // === 主体 2x2 分区：细网格线 ===
-  tft.drawFastHLine(0, 80, 160, UI_GRID);
-  tft.drawFastVLine(85, 40, 88, UI_GRID);
-
-  // === 左上：天气描述（居中、按类型着色）===
+  // === 上方主信息区：天气描述 + 温度（开放式布局，不用网格切割）===
   String weatherStr = weatherCache[currentCity].weather;
   int charCount = utf8CharCount(weatherStr);
   int weatherScale = (charCount <= 2) ? 2 : 1;
-  String weatherShow = clipTextCN(weatherStr, 85, weatherScale);
+  String weatherShow = clipTextCN(weatherStr, 88, weatherScale);
   if (weatherShow.length() == 0) weatherShow = weatherStr;
   int descW = textWidthCN(weatherShow.c_str(), weatherScale);
-  int descX = (85 - descW) / 2;
+  int descX = (88 - descW) / 2;
   if (descX < 2) descX = 2;
-  int descY = (weatherScale == 2) ? 44 : 52;
+  int descY = (weatherScale == 2) ? 48 : 56;
   drawCN(descX, descY, weatherShow.c_str(), weatherTextColor(weatherStr), TFT_BLACK, weatherScale);
 
-  // === 右上：温度（居中、整数显示、自动字号）===
+  // 温度（居中、整数显示、自动字号）
   String tempStr = formatTemperature(weatherCache[currentCity].temperature);
   if (tempStr.length() > 4) tempStr = tempStr.substring(0, 4);
   int tempSize = (tempStr.length() >= 3) ? 2 : 3;
   int tempW = tempStr.length() * 6 * tempSize;
   int suffixW = (tempSize == 3) ? 24 : 20;  // 度数小圆圈 + C 的总宽度
-  int tempX = 86 + (74 - (tempW + suffixW)) / 2;
-  if (tempX < 87) tempX = 87;
-  int tempY = 40 + (40 - 8 * tempSize) / 2;
+  int tempX = 90 + (70 - (tempW + suffixW)) / 2;
+  if (tempX < 91) tempX = 91;
+  int tempY = 40 + (48 - 8 * tempSize) / 2;
   tft.setTextSize(tempSize);
   tft.setTextColor(UI_TEMP, TFT_BLACK);
   tft.setCursor(tempX, tempY);
@@ -874,42 +927,34 @@ void showWeather() {
   tft.setCursor(tempEndX + degGap, tempY);
   tft.print("C");
 
-  // === 左下：风力 / 风向 ===
-  String windPower = clipTextCN(weatherCache[currentCity].windPower, 48);
+  // === 底部圆角状态条：湿度 / 风力 / 风向（三列无网格线）===
+  tft.fillRoundRect(2, 88, 156, 39, 6, UI_CARD);
+  tft.drawRoundRect(2, 88, 156, 39, 6, UI_GRID);
+
+  // 标签
+  drawCN(14, 91, "湿度", UI_LABEL, UI_CARD);
+  drawCN(56, 91, "风力", UI_LABEL, UI_CARD);
+  drawCN(106, 91, "风向", UI_LABEL, UI_CARD);
+
+  // 湿度数值
+  String humShow = clipValue16(weatherCache[currentCity].humidity + "%", 48);
+  int humW = valueWidth16(humShow);
+  drawValue16(6 + (48 - humW) / 2, 108, humShow, UI_VALUE, UI_CARD);
+
+  // 风力数值
+  String windPower = clipValue16(weatherCache[currentCity].windPower, 36);
+  int windPowerW = valueWidth16(windPower);
+  drawValue16(54 + (36 - windPowerW) / 2, 108, windPower, UI_VALUE, UI_CARD);
+
+  // 风向数值（超长风向缩短显示，5 字“无持续风向”显示为“无持续”）
   String windDir = weatherCache[currentCity].windDir;
-  bool longDir = utf8CharCount(windDir) > 3;
-  int row1Y = longDir ? 81 : 86;
-  int row2Y = longDir ? 96 : 106;
-  drawCN(4, row1Y, "风力", UI_LABEL, TFT_BLACK);
-  drawCN(36, row1Y, windPower.c_str(), UI_VALUE, TFT_BLACK);
-  drawCN(4, row2Y, "风向", UI_LABEL, TFT_BLACK);
-  if (!longDir) {
-    String dirShow = clipTextCN(windDir, 48);
-    drawCN(36, row2Y, dirShow.c_str(), UI_VALUE, TFT_BLACK);
-  } else {
-    String dirShow = clipTextCN(windDir, 80);
-    drawCN(4, 111, dirShow.c_str(), UI_VALUE, TFT_BLACK);
+  if (utf8CharCount(windDir) > 4) {
+    if (windDir.indexOf("无持续") >= 0) windDir = "无持续";
+    else windDir = utf8Truncate(windDir, 4);
   }
-
-  // === 右下：湿度 + 进度条 ===
-  int humLabelX = 86 + (74 - textWidthCN("湿度")) / 2;
-  drawCN(humLabelX, 84, "湿度", UI_LABEL, TFT_BLACK);
-  String humStr = weatherCache[currentCity].humidity;
-  String humShow = humStr + "%";
-  if (humShow.length() > 6) humShow = humShow.substring(0, 6);
-  int humW = humShow.length() * 12;  // 2 倍字号，每个 ASCII 字符宽 12px
-  tft.setTextColor(UI_VALUE, TFT_BLACK);
-  tft.setTextSize(2);
-  tft.setCursor(86 + (74 - humW) / 2, 101);
-  tft.print(humShow);
-
-  float humVal = humStr.toFloat();
-  if (humVal < 0) humVal = 0;
-  if (humVal > 100) humVal = 100;
-  int barFill = (int)(56 * humVal / 100.0f + 0.5f);
-  if (barFill > 0 && barFill < 2) barFill = 2;
-  tft.fillRect(95, 120, 56, 6, UI_GRID);
-  if (barFill > 0) tft.fillRect(95, 120, barFill, 6, UI_TITLE);
+  String windDirShow = clipValue16(windDir, 64);
+  int windDirW = valueWidth16(windDirShow);
+  drawValue16(90 + (64 - windDirW) / 2, 108, windDirShow, UI_VALUE, UI_CARD);
 }
 
 void showWifiInfo() {
