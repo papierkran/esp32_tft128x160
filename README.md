@@ -47,7 +47,7 @@ TFT_eSPI 需要在库的 `User_Setup.h` 中配置：`ST7735_DRIVER`、`TFT_WIDTH
 
 - API：`https://uapis.cn/api/v1/misc/weather?city=城市名`（免费无需 key，城市名做 URL 编码）
 - 默认 8 个城市：长沙、邵东、深圳、桂林、武汉、上海、广州、海口
-- 显示内容：城市名（2 倍放大）、天气描述（1 到 2 倍自适应，过长截断）、温度（大号，零下或三位数自动缩小字号）、湿度、风力、风向（4 到 5 字自动换行）、日期时间（右上角 2 倍字号，每秒更新）
+- 显示内容：顶部城市名 + 右上角 2 倍字号时间日期；主体 2x2 分区（天气描述按晴雨雪雾着色并居中、温度取整后按长度自动缩放居中、风力/风向、湿度百分比 + 进度条）；加载时显示进度条和当前城市
 - 自动刷新：每 10 分钟一轮，逐个城市请求，不长时间阻塞按键
 - WiFi 掉线后每 15 秒尝试重连
 
@@ -101,13 +101,18 @@ esp32_tft128x160/
 
 ## 编译与烧录
 
-使用 Arduino IDE（ESP32 core 3.3.10-cn）或 arduino-cli，开发板选择 `ESP32 Dev Module`。
+使用 Arduino IDE（ESP32 core 3.3.10-cn）或 arduino-cli，开发板选择 `ESP32 Dev Module`，并在工具菜单设置：
 
-本机 arduino-cli 示例（依赖库在 `..\esp32\libraries`）：
+- Flash Size：`16MB (128Mb)`
+- Partition Scheme：`16M Flash (3MB APP/9.9MB FATFS)`
+
+默认 4MB 分区方案只给 App 约 1.25MB，当前固件已接近上限；16MB + 3MB APP 方案下固件约占 36%。
+
+本机 arduino-cli 示例（依赖库在 `D:\person_data\workfold\projects\esp32\libraries`）：
 
 ```
-arduino-cli compile --fqbn esp32:esp32:esp32 --libraries "D:\person_data\workfold\projects\esp32\libraries" .
-arduino-cli upload  --fqbn esp32:esp32:esp32 --port COM4 .
+arduino-cli compile --fqbn "esp32:esp32:esp32:FlashSize=16M,PartitionScheme=app3M_fat9M_16MB" --libraries "D:\person_data\workfold\projects\esp32\libraries" .
+arduino-cli upload  --fqbn "esp32:esp32:esp32:FlashSize=16M,PartitionScheme=app3M_fat9M_16MB" --port COM4 .
 ```
 
 ## 字库扩展
