@@ -61,9 +61,13 @@ const char* allCities[] = {
 };
 const int allCitiesCount = sizeof(allCities) / sizeof(allCities[0]);
 
+// 默认城市（首次使用或配置缺失时）
+const char* defaultCities[] = {"长沙", "邵东", "深圳", "桂林", "武汉", "上海", "广州", "海口"};
+const int MAX_CITIES = 8;
+
 // 用户选择的城市（最多8个）
-String userCities[8] = {"长沙", "邵东", "深圳", "桂林"};
-int cityCount = 8;
+String userCities[MAX_CITIES] = {"长沙", "邵东", "深圳", "桂林", "武汉", "上海", "广州", "海口"};
+int cityCount = MAX_CITIES;
 int currentCity = 0;
 
 struct WeatherData {
@@ -75,9 +79,16 @@ struct WeatherData {
   bool valid;
 };
 
-WeatherData weatherCache[8];
+WeatherData weatherCache[MAX_CITIES];
 unsigned long lastRefresh = 0;
-const unsigned long REFRESH_INTERVAL = 600000;
+const unsigned long REFRESH_INTERVAL = 600000;  // 10分钟自动刷新
+int weatherRefreshDone = -1;                    // -1 表示空闲，否则为本轮已刷新的城市数
+int weatherRefreshStart = 0;                    // 本轮刷新起始城市下标
+bool weatherDirty = true;                       // 城市列表变化后需立即刷新
+
+// WiFi断线重连
+unsigned long lastWifiReconnectAttempt = 0;
+const unsigned long WIFI_RECONNECT_INTERVAL = 15000;
 
 // 时间刷新
 unsigned long lastTimeRefresh = 0;
@@ -155,14 +166,8 @@ void loadWifiConfig() {
   wifiPassword = preferences.getString("password", "");
   preferences.end();
 
-// 默认配置（首次使用）
-  if (wifiSsid.length() == 0) {
-    wifiSsid = "YOUR_WIFI_SSID";
-    wifiPassword = "YOUR_WIFI_PASSWORD";
-    saveWifiConfig(wifiSsid, wifiPassword);
-  }
-
-  Serial.println("Loaded: SSID=" + wifiSsid);
+  // 未配置时保持为空，由 setup() 引导进入 AP 配网
+  Serial.println("Loaded: SSID=" + (wifiSsid.length() > 0 ? wifiSsid : String("(none)")));
 }
 
 void saveWifiConfig(String ssid, String pass) {
@@ -183,14 +188,13 @@ void clearWifiConfig() {
 // ========== 城市配置管理 ==========
 void loadCityConfig() {
   preferences.begin("city-config", true);
-  cityCount = preferences.getInt("count", 8);
-  for (int i = 0; i < cityCount && i < 8; i++) {
+  cityCount = preferences.getInt("count", MAX_CITIES);
+  if (cityCount < 1 || cityCount > MAX_CITIES) cityCount = MAX_CITIES;
+  for (int i = 0; i < cityCount; i++) {
     String key = "city" + String(i);
     userCities[i] = preferences.getString(key.c_str(), "");
     if (userCities[i].length() == 0) {
-      // 默认城市
-      const char* defaults[] = {"长沙", "邵东", "深圳", "桂林", "武汉", "上海", "广州", "海口"};
-      userCities[i] = defaults[i];
+      userCities[i] = defaultCities[i];
     }
   }
   preferences.end();
@@ -200,7 +204,7 @@ void loadCityConfig() {
 void saveCityConfig() {
   preferences.begin("city-config", false);
   preferences.putInt("count", cityCount);
-  for (int i = 0; i < cityCount && i < 8; i++) {
+  for (int i = 0; i < cityCount && i < MAX_CITIES; i++) {
     String key = "city" + String(i);
     preferences.putString(key.c_str(), userCities[i]);
   }
@@ -208,76 +212,149 @@ void saveCityConfig() {
   Serial.println("[City] Saved " + String(cityCount) + " cities");
 }
 
+// ========== 通用工具 ==========
+String htmlEscape(const String &s) {
+  String out;
+  out.reserve(s.length() + 16);
+  for (size_t i = 0; i < s.length(); i++) {
+    char c = s[i];
+    switch (c) {
+      case '&': out += "&amp;"; break;
+      case '<': out += "&lt;"; break;
+      case '>': out += "&gt;"; break;
+      case '"': out += "&quot;"; break;
+      case '\'': out += "&#39;"; break;
+      default: out += c; break;
+    }
+  }
+  return out;
+}
+
+int hexValue(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+void urlDecode(String &str) {
+  String out;
+  out.reserve(str.length());
+  for (size_t i = 0; i < str.length(); i++) {
+    char c = str[i];
+    if (c == '+') {
+      out += ' ';
+    } else if (c == '%' && i + 2 < str.length()) {
+      int hi = hexValue(str[i + 1]);
+      int lo = hexValue(str[i + 2]);
+      if (hi >= 0 && lo >= 0) {
+        out += (char)((hi << 4) | lo);
+        i += 2;
+        continue;
+      }
+      out += c;
+    } else {
+      out += c;
+    }
+  }
+  str = out;
+}
+
+String urlEncode(const String &str) {
+  static const char *hex = "0123456789ABCDEF";
+  String out;
+  out.reserve(str.length() * 3);
+  for (size_t i = 0; i < str.length(); i++) {
+    unsigned char c = (unsigned char)str[i];
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+        c == '-' || c == '_' || c == '.' || c == '~') {
+      out += (char)c;
+    } else {
+      out += '%';
+      out += hex[c >> 4];
+      out += hex[c & 0x0F];
+    }
+  }
+  return out;
+}
+
+String getFormField(const String &body, const String &key) {
+  int start = 0;
+  while (start <= (int)body.length()) {
+    int end = body.indexOf('&', start);
+    if (end < 0) end = body.length();
+    int eq = body.indexOf('=', start);
+    if (eq >= 0 && eq < end) {
+      if (body.substring(start, eq) == key) {
+        return body.substring(eq + 1, end);
+      }
+    }
+    if (end >= (int)body.length()) break;
+    start = end + 1;
+  }
+  return "";
+}
+
+int utf8CharCount(const String &str) {
+  int count = 0;
+  for (size_t i = 0; i < str.length(); i++) {
+    if (((uint8_t)str[i] & 0xC0) != 0x80) count++;
+  }
+  return count;
+}
+
+String utf8Truncate(const String &str, int maxChars) {
+  int count = 0;
+  for (size_t i = 0; i < str.length(); i++) {
+    if (((uint8_t)str[i] & 0xC0) != 0x80) {
+      if (count == maxChars) return str.substring(0, i);
+      count++;
+    }
+  }
+  return str;
+}
+
+void sendHttp(WiFiClient &client, const String &html, const String &status = "200 OK") {
+  client.println("HTTP/1.1 " + status);
+  client.println("Content-type:text/html; charset=utf-8");
+  client.println("Connection:close");
+  client.println();
+  client.print(html);
+}
+
 // ========== AP配网网页 ==========
 String scanNetworksHtml() {
-  String html = "";
+  String html = "<option value=''>-- 选择网络 --</option>";
   int n = WiFi.scanNetworks();
   for (int i = 0; i < n; i++) {
-    html += "<option value='" + WiFi.SSID(i) + "'>" + WiFi.SSID(i) + " (" + String(WiFi.RSSI(i)) + "dBm)</option>";
+    String raw = WiFi.SSID(i);
+    if (raw.length() == 0) continue;
+    String esc = htmlEscape(raw);
+    html += "<option value='" + esc + "'>" + esc + " (" + String(WiFi.RSSI(i)) + "dBm)</option>";
+  }
+  html += "<option value='__manual__'>手动输入...</option>";
+  return html;
+}
+
+String buildCitySelects() {
+  String html = "";
+  for (int i = 0; i < cityCount && i < MAX_CITIES; i++) {
+    html += "<label>城市" + String(i + 1) + ":</label><select name='city" + String(i) + "'>";
+    for (int j = 0; j < allCitiesCount; j++) {
+      String c = String(allCities[j]);
+      html += "<option value='" + htmlEscape(c) + "'";
+      if (userCities[i] == c) html += " selected";
+      html += ">" + htmlEscape(c) + "</option>";
+    }
+    html += "</select>";
   }
   return html;
 }
 
-void handleClient() {
-  WiFiClient client = server.available();
-  if (!client) return;
-
-  Serial.println("New client connected");
-  
-  String request = "";
-  String body = "";
-  bool isBody = false;
-  int contentLength = 0;
-  
-  unsigned long timeout = millis();
-  while (client.connected() && millis() - timeout < 10000) {
-    if (client.available()) {
-      char c = client.read();
-      timeout = millis();
-      
-      if (!isBody) {
-        request += c;
-        // 检查是否到达header末尾
-        if (request.endsWith("\r\n\r\n")) {
-          // 提取Content-Length
-          int clIdx = request.indexOf("Content-Length:");
-          if (clIdx >= 0) {
-            int start = clIdx + 15;
-            int end = request.indexOf("\r\n", start);
-            contentLength = request.substring(start, end).toInt();
-            Serial.println("Content-Length: " + String(contentLength));
-          }
-          isBody = true;
-        }
-      } else {
-        body += c;
-        if (body.length() >= contentLength) {
-          break;  // 已经读取完所有数据
-        }
-      }
-    }
-  }
-  
-  Serial.println("Request: " + request.substring(0, 50));
-  Serial.println("Body: " + body);
-  
-  // 处理GET请求（主页）
-  if (request.indexOf("GET / ") >= 0 && request.indexOf("GET / ") < 10) {
-    String networks = scanNetworksHtml();
-    String citiesOptions = "";
-    for (int i = 0; i < allCitiesCount; i++) {
-      citiesOptions += "<option value='" + String(allCities[i]) + "'>" + String(allCities[i]) + "</option>";
-    }
-    String citySelects = "";
-    for (int i = 0; i < 8; i++) {
-      String selected = "";
-      for (int j = 0; j < allCitiesCount; j++) {
-        if (userCities[i] == allCities[j]) { selected = " selected"; break; }
-      }
-      citySelects += "<label>城市" + String(i + 1) + ":</label><select name='city" + String(i) + "'>" + citiesOptions + "</select>";
-    }
-    String html = R"(
-<!DOCTYPE html>
+String buildMainPage() {
+  String networks = scanNetworksHtml();
+  String citySelects = buildCitySelects();
+  String html = R"HTML(<!DOCTYPE html>
 <html>
 <head>
 <meta charset='UTF-8'>
@@ -302,25 +379,21 @@ h3{color:#666;margin:5px 0}
 <body>
 <div class='container'>
 <h2>ESP32 配置</h2>
-<div class='info'>IP: )" + WiFi.softAPIP().toString() + R"(</div>
+<div class='info'>IP: )HTML" + WiFi.softAPIP().toString() + R"HTML(</div>
 <form action='/save' method='POST'>
 <div class='section'>
 <h3>WiFi设置</h3>
 <label>WiFi网络:</label>
-<select name='ssid'>)" + networks + R"(</select>
+<select name='ssid' id='ssid' onchange='document.getElementById("manual_ssid").style.display=(this.value==="__manual__")?"block":"none"'>
+)HTML" + networks + R"HTML(</select>
+<label>或手动输入WiFi名称:</label>
+<input type='text' id='manual_ssid' name='manual_ssid' placeholder='WiFi名称' style='display:none'>
 <label>密码:</label>
 <input type='password' name='password' placeholder='WiFi密码'>
 </div>
 <div class='section'>
 <h3>城市设置</h3>
-<label>城市1:</label><select name='city0'>)" + citiesOptions + R"(</select>
-<label>城市2:</label><select name='city1'>)" + citiesOptions + R"(</select>
-<label>城市3:</label><select name='city2'>)" + citiesOptions + R"(</select>
-<label>城市4:</label><select name='city3'>)" + citiesOptions + R"(</select>
-<label>城市5:</label><select name='city4'>)" + citiesOptions + R"(</select>
-<label>城市6:</label><select name='city5'>)" + citiesOptions + R"(</select>
-<label>城市7:</label><select name='city6'>)" + citiesOptions + R"(</select>
-<label>城市8:</label><select name='city7'>)" + citiesOptions + R"(</select>
+)HTML" + citySelects + R"HTML(
 </div>
 <button type='submit'>保存并重启</button>
 </form>
@@ -330,134 +403,13 @@ h3{color:#666;margin:5px 0}
 </div>
 </body>
 </html>
-)";
-    client.println("HTTP/1.1 200 OK");
-    client.println("Content-type:text/html");
-    client.println("Connection:close");
-    client.println();
-    client.print(html);
-  }
-  // 处理POST /save请求
-  else if (request.indexOf("POST /save") >= 0 && body.length() > 0) {
-    Serial.println("=== Processing POST /save ===");
-    Serial.println("Body: [" + body + "]");
-    
-    String ssid = "";
-    String password = "";
-    
-    // 解析参数
-    // 格式: ssid=xxx&manual_ssid=xxx&password=xxx
-    
-    // 提取ssid
-    int ssidStart = body.indexOf("ssid=");
-    if (ssidStart >= 0) {
-      ssidStart += 5;
-      int ssidEnd = body.indexOf("&", ssidStart);
-      if (ssidEnd < 0) ssidEnd = body.length();
-      ssid = body.substring(ssidStart, ssidEnd);
-    }
-    
-    // 提取manual_ssid
-    int manualStart = body.indexOf("manual_ssid=");
-    if (manualStart >= 0) {
-      manualStart += 12;
-      int manualEnd = body.indexOf("&", manualStart);
-      if (manualEnd < 0) manualEnd = body.length();
-      String manual = body.substring(manualStart, manualEnd);
-      if (ssid == "__manual__" || ssid.length() == 0) {
-        ssid = manual;
-      }
-    }
-    
-    // 提取password
-    int passStart = body.indexOf("password=");
-    if (passStart >= 0) {
-      passStart += 9;
-      int passEnd = body.indexOf("&", passStart);
-      if (passEnd < 0) passEnd = body.length();
-      password = body.substring(passStart, passEnd);
-    }
-    
-    // URL解码
-    urlDecode(ssid);
-    urlDecode(password);
-    
-    Serial.println("Parsed SSID: [" + ssid + "]");
-    Serial.println("Parsed Pass: [" + password + "]");
-    
-    if (ssid.length() > 0) {
-      saveWifiConfig(ssid, password);
-      
-      String html = R"(
-<!DOCTYPE html>
-<html><head><meta charset='UTF-8'>
-<title>保存成功</title>
-<style>body{font-family:Arial;text-align:center;padding:50px}
-h2{color:#4CAF50}p{font-size:18px}</style>
-</head><body>
-<h2>配置已保存!</h2>
-<p>SSID: )" + ssid + R"(</p>
-<p>ESP32正在重启...</p>
-</body></html>
-)";
-      client.println("HTTP/1.1 200 OK");
-      client.println("Content-type:text/html");
-      client.println("Connection:close");
-      client.println();
-      client.print(html);
-      delay(1000);
-      ESP.restart();
-    } else {
-      client.println("HTTP/1.1 200 OK");
-      client.println("Content-type:text/html");
-      client.println("Connection:close");
-      client.println();
-      client.print("<html><body><h2>错误: WiFi名称为空</h2><a href='/'>返回</a></body></html>");
-    }
-  }
-  // 处理POST /clear请求
-  else if (request.indexOf("POST /clear") >= 0) {
-    clearWifiConfig();
-    String html = R"(
-<!DOCTYPE html>
-<html><head><meta charset='UTF-8'>
-<title>已清除</title>
-<style>body{font-family:Arial;text-align:center;padding:50px}
-h2{color:#f44336}</style>
-</head><body>
-<h2>配置已清除!</h2>
-<p>ESP32正在重启...</p>
-</body></html>
-)";
-    client.println("HTTP/1.1 200 OK");
-    client.println("Content-type:text/html");
-    client.println("Connection:close");
-    client.println();
-    client.print(html);
-    delay(1000);
-    ESP.restart();
-  }
-  // 处理GET /cities请求
-  else if (request.indexOf("GET /cities") >= 0) {
-    String options = "";
-    for (int i = 0; i < allCitiesCount; i++) {
-      options += "<option value='" + String(allCities[i]) + "'>" + String(allCities[i]) + "</option>";
-    }
-    
-    String selects = "";
-    for (int i = 0; i < 4; i++) {
-      selects += "<div class='form-group'>";
-      selects += "<label>城市" + String(i + 1) + ":</label>";
-      selects += "<select name='city" + String(i) + "'>";
-      for (int j = 0; j < allCitiesCount; j++) {
-        String selected = (userCities[i] == allCities[j]) ? " selected" : "";
-        selects += "<option value='" + String(allCities[j]) + "'" + selected + ">" + String(allCities[j]) + "</option>";
-      }
-      selects += "</select></div>";
-    }
-    
-    String html = R"(
-<!DOCTYPE html>
+)HTML";
+  return html;
+}
+
+String buildCitiesPage() {
+  String citySelects = buildCitySelects();
+  String html = R"HTML(<!DOCTYPE html>
 <html>
 <head>
 <meta charset='UTF-8'>
@@ -466,60 +418,172 @@ h2{color:#f44336}</style>
 <style>
 body{font-family:Arial;margin:20px;background:#f0f0f0}
 .container{max-width:400px;margin:0 auto;background:white;padding:20px;border-radius:10px;box-shadow:0 2px 10px rgba(0,0,0,0.1)}
-h2{color:#333;text-align:center}
-.form-group{margin:15px 0}
-label{display:block;margin-bottom:5px;font-weight:bold}
-select{width:100%;padding:10px;border:1px solid #ddd;border-radius:5px;box-sizing:border-box;font-size:16px}
-button{width:100%;padding:12px;background:#4CAF50;color:white;border:none;border-radius:5px;font-size:16px;cursor:pointer;margin-top:10px}
+h2{color:#333;text-align:center;border-bottom:2px solid #4CAF50;padding-bottom:10px}
+label{display:block;margin:8px 0 3px;font-weight:bold;font-size:14px}
+select{width:100%;padding:8px;border:1px solid #ddd;border-radius:5px;box-sizing:border-box;font-size:14px;margin-bottom:5px;background:white}
+button{width:100%;padding:12px;background:#4CAF50;color:white;border:none;border-radius:5px;font-size:16px;cursor:pointer;margin-top:15px}
 button:hover{background:#45a049}
-.btn-back{background:#2196F3;margin-top:10px}
-.btn-back:hover{background:#0b7dda}
+.tip{background:#e3f2fd;padding:8px;border-radius:5px;margin:10px 0;font-size:13px;color:#333}
 </style>
 </head>
 <body>
 <div class='container'>
 <h2>城市设置</h2>
+<div class='tip'>保存后请在设备上按 K4 返回天气页面</div>
 <form action='/save-cities' method='POST'>
-)" + selects + R"(
+)HTML" + citySelects + R"HTML(
 <button type='submit'>保存</button>
 </form>
-<a href='/' class='btn-back' style='display:block;text-align:center;padding:12px;color:white;text-decoration:none;border-radius:5px;font-size:16px'>返回WiFi配置</a>
 </div>
 </body>
 </html>
-)";
-    client.println("HTTP/1.1 200 OK");
-    client.println("Content-type:text/html");
-    client.println("Connection:close");
-    client.println();
-    client.print(html);
+)HTML";
+  return html;
+}
+
+bool applyCityFields(const String &body) {
+  bool changed = false;
+  for (int i = 0; i < cityCount && i < MAX_CITIES; i++) {
+    String raw = getFormField(body, "city" + String(i));
+    if (raw.length() == 0) continue;
+    urlDecode(raw);
+    raw.trim();
+    if (raw.length() > 0 && userCities[i] != raw) {
+      userCities[i] = raw;
+      changed = true;
+    }
   }
-  // 处理POST /save-cities请求
-  else if (request.indexOf("POST /save-cities") >= 0 && body.length() > 0) {
-    Serial.println("=== Processing POST /save-cities ===");
-    Serial.println("Body: [" + body + "]");
-    
-    // 解析表单数据中的city0, city1, city2, city3
-    for (int i = 0; i < 4; i++) {
-      String key = "city" + String(i) + "=";
-      int start = body.indexOf(key);
-      if (start >= 0) {
-        start += key.length();
-        int end = body.indexOf("&", start);
-        if (end < 0) end = body.length();
-        String city = body.substring(start, end);
-        urlDecode(city);
-        if (city.length() > 0) {
-          userCities[i] = city;
-          Serial.println("City " + String(i) + ": " + city);
+  if (changed) saveCityConfig();
+  return changed;
+}
+
+void invalidateWeatherCache() {
+  for (int i = 0; i < MAX_CITIES; i++) {
+    weatherCache[i].valid = false;
+    weatherCache[i].weather = "";
+    weatherCache[i].temperature = "";
+    weatherCache[i].humidity = "";
+    weatherCache[i].windDir = "";
+    weatherCache[i].windPower = "";
+  }
+  weatherRefreshDone = -1;
+  weatherDirty = true;
+  lastRefresh = 0;
+  currentCity = 0;
+}
+
+void handleClient() {
+  WiFiClient client = server.available();
+  if (!client) return;
+
+  Serial.println("New client connected");
+
+  String request = "";
+  String body = "";
+  bool isBody = false;
+  int contentLength = 0;
+
+  unsigned long timeout = millis();
+  while (client.connected() && millis() - timeout < 10000) {
+    if (client.available()) {
+      char c = client.read();
+      timeout = millis();
+
+      if (!isBody) {
+        request += c;
+        if (request.endsWith("\r\n\r\n")) {
+          int clIdx = request.indexOf("Content-Length:");
+          if (clIdx < 0) clIdx = request.indexOf("content-length:");
+          if (clIdx >= 0) {
+            int start = request.indexOf(':', clIdx) + 1;
+            int end = request.indexOf("\r\n", start);
+            contentLength = request.substring(start, end).toInt();
+          }
+          isBody = true;
+          if (contentLength <= 0) break;
         }
+      } else {
+        body += c;
+        if ((int)body.length() >= contentLength) break;
       }
     }
-    
-    saveCityConfig();
-    
-    String html = R"(
-<!DOCTYPE html>
+  }
+
+  // 解析请求路径（精确匹配，避免 /save 误匹配 /save-cities）
+  String path = "";
+  int sp1 = request.indexOf(' ');
+  if (sp1 >= 0) {
+    int sp2 = request.indexOf(' ', sp1 + 1);
+    if (sp2 > sp1) path = request.substring(sp1 + 1, sp2);
+  }
+  bool isPost = request.startsWith("POST ");
+  Serial.println("Path: " + path);
+
+  if (!isPost && path == "/") {
+    sendHttp(client, buildMainPage());
+  } else if (isPost && path == "/save") {
+    String ssid = getFormField(body, "ssid");
+    urlDecode(ssid);
+    ssid.trim();
+    String manual = getFormField(body, "manual_ssid");
+    urlDecode(manual);
+    manual.trim();
+    if (ssid == "__manual__" || ssid.length() == 0) ssid = manual;
+    String password = getFormField(body, "password");
+    urlDecode(password);
+
+    Serial.println("Parsed SSID: [" + ssid + "]");
+
+    if (ssid.length() > 0 && ssid != "__manual__") {
+      saveWifiConfig(ssid, password);
+      applyCityFields(body);
+      invalidateWeatherCache();
+      String html = R"HTML(<!DOCTYPE html>
+<html><head><meta charset='UTF-8'>
+<title>保存成功</title>
+<style>body{font-family:Arial;text-align:center;padding:50px}
+h2{color:#4CAF50}p{font-size:18px}</style>
+</head><body>
+<h2>配置已保存!</h2>
+<p>SSID: )HTML" + htmlEscape(ssid) + R"HTML(</p>
+<p>ESP32正在重启...</p>
+</body></html>
+)HTML";
+      sendHttp(client, html);
+      delay(800);
+      ESP.restart();
+    } else {
+      sendHttp(client, R"HTML(<!DOCTYPE html>
+<html><head><meta charset='UTF-8'></head>
+<body style='font-family:Arial;text-align:center;padding:50px'>
+<h2>错误: WiFi名称为空</h2><a href='/'>返回</a>
+</body></html>
+)HTML");
+    }
+  } else if (isPost && path == "/clear") {
+    clearWifiConfig();
+    String html = R"HTML(<!DOCTYPE html>
+<html><head><meta charset='UTF-8'>
+<title>已清除</title>
+<style>body{font-family:Arial;text-align:center;padding:50px}
+h2{color:#f44336}p{font-size:18px}</style>
+</head><body>
+<h2>配置已清除!</h2>
+<p>ESP32正在重启...</p>
+</body></html>
+)HTML";
+    sendHttp(client, html);
+    delay(800);
+    ESP.restart();
+  } else if (!isPost && path == "/cities") {
+    sendHttp(client, buildCitiesPage());
+  } else if (isPost && path == "/save-cities") {
+    bool changed = applyCityFields(body);
+    if (changed) {
+      invalidateWeatherCache();
+      Serial.println("[City] Updated via web");
+    }
+    sendHttp(client, R"HTML(<!DOCTYPE html>
 <html><head><meta charset='UTF-8'>
 <title>保存成功</title>
 <style>body{font-family:Arial;text-align:center;padding:50px}
@@ -528,44 +592,14 @@ h2{color:#4CAF50}p{font-size:18px}</style>
 <h2>城市配置已保存!</h2>
 <p>请返回设备，按K4键回到天气页面</p>
 </body></html>
-)";
-    client.println("HTTP/1.1 200 OK");
-    client.println("Content-type:text/html");
-    client.println("Connection:close");
-    client.println();
-    client.print(html);
+)HTML");
+  } else {
+    sendHttp(client, "<html><body><h2>404 Not Found</h2></body></html>", "404 Not Found");
   }
-  
+
   delay(10);
   client.stop();
   Serial.println("Client disconnected");
-}
-
-// URL解码函数
-void urlDecode(String &str) {
-  str.replace("+", " ");
-  str.replace("%20", " ");
-  str.replace("%21", "!");
-  str.replace("%22", "\"");
-  str.replace("%23", "#");
-  str.replace("%24", "$");
-  str.replace("%25", "%");
-  str.replace("%26", "&");
-  str.replace("%27", "'");
-  str.replace("%28", "(");
-  str.replace("%29", ")");
-  str.replace("%2A", "*");
-  str.replace("%2B", "+");
-  str.replace("%2C", ",");
-  str.replace("%2F", "/");
-  str.replace("%3A", ":");
-  str.replace("%3B", ";");
-  str.replace("%3C", "<");
-  str.replace("%3D", "=");
-  str.replace("%3E", ">");
-  str.replace("%3F", "?");
-  str.replace("%40", "@");
-  str.trim();
 }
 
 // ========== 主菜单 ==========
@@ -595,7 +629,7 @@ bool fetchWeather(const char* city, int index) {
 
   HTTPClient http;
   http.setTimeout(5000);
-  http.begin("https://uapis.cn/api/v1/misc/weather?city=" + String(city));
+  http.begin("https://uapis.cn/api/v1/misc/weather?city=" + urlEncode(String(city)));
   int httpCode = http.GET();
 
   Serial.print("[Weather] HTTP Code: ");
@@ -607,7 +641,7 @@ bool fetchWeather(const char* city, int index) {
     Serial.print("[Weather] Response: ");
     Serial.println(payload);
 
-    StaticJsonDocument<1024> doc;
+    JsonDocument doc;
     if (!deserializeJson(doc, payload)) {
       weatherCache[index].weather = doc["weather"].as<String>();
       weatherCache[index].temperature = doc["temperature"].as<String>();
@@ -627,7 +661,7 @@ bool fetchWeather(const char* city, int index) {
     http.end();
     Serial.println("[Weather] Request failed");
   }
-  weatherCache[index].valid = false;
+  // 失败时保留旧数据（若已有有效缓存），避免一次网络抖动就清空屏幕
   return false;
 }
 
@@ -635,24 +669,31 @@ void fetchAllWeather() {
   tft.fillScreen(TFT_BLACK);
   drawCN(5, 5, "正在获取", TFT_YELLOW, TFT_BLACK);
 
+  // 8个城市分两列显示：每列4个
   for (int i = 0; i < cityCount; i++) {
-    drawCN(5, 25 + i * 16, userCities[i].c_str(), TFT_WHITE, TFT_BLACK);
-    if (fetchWeather(userCities[i].c_str(), i)) {
-      tft.setCursor(40, 27 + i * 16);
-      tft.setTextColor(TFT_GREEN, TFT_BLACK);
-      tft.setTextSize(1);
-      tft.print("OK");
-    }
-    delay(300);
+    int col = i / 4;
+    int row = i % 4;
+    int x = 4 + col * 78;
+    int y = 36 + row * 18;
+    drawCN(x, y, userCities[i].c_str(), TFT_WHITE, TFT_BLACK);
+    bool ok = fetchWeather(userCities[i].c_str(), i);
+    tft.setTextColor(ok ? TFT_GREEN : TFT_RED, TFT_BLACK);
+    tft.setTextSize(1);
+    tft.setCursor(x + 64, y + 2);
+    tft.print(ok ? "OK" : "X");
+    delay(200);
   }
   lastRefresh = millis();
+  weatherDirty = false;
+  weatherRefreshDone = -1;
 }
 
 void showWeather() {
   tft.fillScreen(TFT_BLACK);
 
   if (!weatherCache[currentCity].valid) {
-    drawCN(30, 50, "获取失败", TFT_RED, TFT_BLACK);
+    bool loading = (weatherRefreshDone >= 0) || (weatherDirty && WiFi.status() == WL_CONNECTED);
+    drawCN(48, 50, loading ? "正在获取" : "获取失败", TFT_RED, TFT_BLACK);
     return;
   }
 
@@ -661,7 +702,7 @@ void showWeather() {
   drawCN(4, 5, userCities[currentCity].c_str(), TFT_CYAN, TFT_BLACK, 2);
 
   struct tm timeinfo;
-  if (getLocalTime(&timeinfo)) {
+  if (getLocalTime(&timeinfo, 10)) {
     tft.setTextColor(TFT_WHITE, TFT_BLACK);
     tft.setTextSize(1);
     // 时间（上行）
@@ -675,48 +716,47 @@ void showWeather() {
   // === 分隔线 ===
   tft.drawFastHLine(0, 38, 160, TFT_WHITE);
 
-  // === 左侧区域：天气描述(放大) + 风力 ===
+  // === 左侧区域：天气描述(放大) + 风力 + 风向 ===
   String weatherStr = weatherCache[currentCity].weather;
-  // 计算中文字符数（UTF-8编码，每个中文字符3字节）
-  int charCount = 0;
-  for (int i = 0; i < weatherStr.length(); i++) {
-    if ((weatherStr[i] & 0xC0) != 0x80) charCount++;
+  int charCount = utf8CharCount(weatherStr);
+  // 左侧宽度只够2个汉字放大，3字及以上用1倍，并裁剪防止越过右侧分隔线
+  int weatherScale = (charCount <= 2) ? 2 : 1;
+  String weatherShow = (charCount <= 5) ? weatherStr : utf8Truncate(weatherStr, 5);
+  drawCN(4, 44, weatherShow.c_str(), TFT_WHITE, TFT_BLACK, weatherScale);
+
+  // 风力（可能是中文“4级”，用drawCN同时支持中英文）
+  drawCN(4, 82, "风力", TFT_WHITE, TFT_BLACK);
+  drawCN(36, 82, weatherCache[currentCity].windPower.c_str(), TFT_GREEN, TFT_BLACK);
+
+  // 风向（4~5字如“西北偏北”“无持续风向”时另起一行）
+  String windDir = weatherCache[currentCity].windDir;
+  drawCN(4, 98, "风向", TFT_WHITE, TFT_BLACK);
+  if (utf8CharCount(windDir) <= 3) {
+    drawCN(36, 98, windDir.c_str(), TFT_GREEN, TFT_BLACK);
+  } else {
+    String dirShow = utf8Truncate(windDir, 5);
+    drawCN(4, 112, dirShow.c_str(), TFT_GREEN, TFT_BLACK);
   }
-  Serial.print("[Weather] Str: ");
-  Serial.print(weatherStr);
-  Serial.print(" Length: ");
-  Serial.print(weatherStr.length());
-  Serial.print(" Chars: ");
-  Serial.println(charCount);
-  int weatherScale = (charCount > 3) ? 1 : 2;
-  Serial.print("[Weather] Scale: ");
-  Serial.println(weatherScale);
-  drawCN(4, 44, weatherStr.c_str(), TFT_WHITE, TFT_BLACK, weatherScale);
-
-// 风力
-  drawCN(4, 84, "风力", TFT_WHITE, TFT_BLACK);
-  tft.setTextColor(TFT_GREEN, TFT_BLACK);
-  tft.setTextSize(1);
-  tft.setCursor(36, 86);
-  tft.print(weatherCache[currentCity].windPower);
-
-  // 风向
-  drawCN(4, 100, "风向", TFT_WHITE, TFT_BLACK);
-  drawCN(36, 100, weatherCache[currentCity].windDir.c_str(), TFT_GREEN, TFT_BLACK);
 
   // === 右侧区域：温度大字 + 湿度(温度下方) ===
   tft.drawFastVLine(85, 40, 80, TFT_WHITE);
 
   tft.setTextColor(TFT_YELLOW, TFT_BLACK);
-  tft.setTextSize(3);
-  tft.setCursor(90, 50);
-  tft.print(weatherCache[currentCity].temperature);
+  String tempStr = weatherCache[currentCity].temperature;
+  // 负数或3位温度用2号字，避免超出屏幕右边界
+  int tempSize = (tempStr.length() >= 3) ? 2 : 3;
+  int tempY = (tempSize == 3) ? 50 : 60;
+  tft.setTextSize(tempSize);
+  tft.setCursor(90, tempY);
+  tft.print(tempStr);
   int tempX = tft.getCursorX();
-  tft.drawCircle(tempX + 2, 52, 3, TFT_YELLOW);
-  tft.setCursor(tempX + 8, 50);
+  int degGap = (tempSize == 3) ? 8 : 6;
+  int degR = (tempSize == 3) ? 3 : 2;
+  tft.drawCircle(tempX + 2, tempY + 2, degR, TFT_YELLOW);
+  tft.setCursor(tempX + degGap, tempY);
   tft.print("C");
 
-// 湿度（温度下方）
+  // 湿度（温度下方）
   tft.drawFastHLine(90, 80, 60, TFT_WHITE);
   drawCN(90, 84, "湿度", TFT_WHITE, TFT_BLACK);
   tft.setTextColor(TFT_GREEN, TFT_BLACK);
@@ -724,8 +764,7 @@ void showWeather() {
   tft.setCursor(90, 102);
   tft.print(weatherCache[currentCity].humidity);
   tft.print("%");
-
-  }
+}
 
 void showWifiInfo() {
   tft.fillScreen(TFT_BLACK);
@@ -764,7 +803,7 @@ void showWifiInfo() {
 
   drawCN(2, 96, "时间", TFT_WHITE, TFT_BLACK);
   struct tm timeinfo;
-  if (getLocalTime(&timeinfo)) {
+  if (getLocalTime(&timeinfo, 10)) {
     tft.setTextColor(TFT_YELLOW, TFT_BLACK);
     tft.setTextSize(2);
     tft.setCursor(36, 96);
@@ -773,7 +812,7 @@ void showWifiInfo() {
 
   tft.setTextColor(TFT_DARKGREY, TFT_BLACK);
   tft.setTextSize(1);
-  tft.setCursor(2, 128);
+  tft.setCursor(2, 120);
   tft.print("K4:Back");
 }
 
@@ -818,7 +857,7 @@ void showAPConfigPage() {
   tft.print("http://192.168.4.1");
 
   tft.setTextColor(TFT_DARKGREY, TFT_BLACK);
-  tft.setCursor(2, 128);
+  tft.setCursor(2, 120);
   tft.print("K4:Back");
 }
 
@@ -854,7 +893,7 @@ void showCityHotspotPage() {
   tft.print("http://192.168.4.1/cities");
 
   tft.setTextColor(TFT_DARKGREY, TFT_BLACK);
-  tft.setCursor(2, 128);
+  tft.setCursor(2, 120);
   tft.print("K4:Back");
 }
 
@@ -864,7 +903,12 @@ void setup() {
   delay(1000);
   Serial.println("\n=== ESP32 ===");
 
-  for (int i = 0; i < 4; i++) pinMode(btnPins[i], INPUT_PULLUP);
+  // GPIO34/35 是输入专用引脚，没有内部上拉，设置 INPUT_PULLUP 会报 gpio_pullup_en 错误
+  // 这两个按键依赖外部上拉电阻（按下接地），这里按普通输入读取
+  pinMode(BTN_UP, INPUT_PULLUP);
+  pinMode(BTN_DOWN, INPUT_PULLUP);
+  pinMode(BTN_OK, INPUT);
+  pinMode(BTN_BACK, INPUT);
   
   // 初始化背光PWM
   ledcAttach(TFT_BLK, 5000, 8);  // 引脚，5kHz，8位分辨率
@@ -951,8 +995,44 @@ void loop() {
 
   handleButtons();
 
-if (currentState == STATE_AP_CONFIG || currentState == STATE_CITY_HOTSPOT) {
+  if (currentState == STATE_AP_CONFIG || currentState == STATE_CITY_HOTSPOT) {
     handleClient();
+  }
+
+  // WiFi断线自动重连（仅STA相关页面）
+  bool staState = (currentState == STATE_MENU || currentState == STATE_WEATHER || currentState == STATE_WIFI_INFO);
+  if (staState && wifiSsid.length() > 0 && WiFi.status() != WL_CONNECTED &&
+      millis() - lastWifiReconnectAttempt > WIFI_RECONNECT_INTERVAL) {
+    lastWifiReconnectAttempt = millis();
+    Serial.println("[WiFi] Reconnecting...");
+    WiFi.disconnect();
+    WiFi.begin(wifiSsid.c_str(), wifiPassword.c_str());
+  }
+
+  // 天气自动刷新：每10分钟一轮，每次loop只取一个城市，避免长时间阻塞按键
+  if (currentState == STATE_WEATHER) {
+    bool due = weatherDirty || (millis() - lastRefresh >= REFRESH_INTERVAL);
+    if (weatherRefreshDone < 0 && due && WiFi.status() == WL_CONNECTED && cityCount > 0) {
+      weatherRefreshStart = currentCity;
+      weatherRefreshDone = 0;
+      Serial.println("[Weather] Auto refresh start");
+    }
+    if (weatherRefreshDone >= 0 && WiFi.status() == WL_CONNECTED) {
+      int idx = (weatherRefreshStart + weatherRefreshDone) % cityCount;
+      fetchWeather(userCities[idx].c_str(), idx);
+      if (idx == currentCity) {
+        showWeather();
+        lastTimeRefresh = millis();
+      }
+      weatherRefreshDone++;
+      if (weatherRefreshDone >= cityCount) {
+        weatherRefreshDone = -1;
+        weatherDirty = false;
+        lastRefresh = millis();
+        Serial.println("[Weather] Auto refresh done");
+        if (!weatherCache[currentCity].valid) showWeather();
+      }
+    }
   }
 
   if (currentState == STATE_WIFI_INFO && millis() - lastWifiRefresh > WIFI_REFRESH_INTERVAL) {
@@ -962,7 +1042,7 @@ if (currentState == STATE_AP_CONFIG || currentState == STATE_CITY_HOTSPOT) {
 
   if (currentState == STATE_WEATHER && millis() - lastTimeRefresh > TIME_REFRESH_INTERVAL) {
     struct tm timeinfo;
-    if (getLocalTime(&timeinfo)) {
+    if (getLocalTime(&timeinfo, 10)) {
       tft.setTextColor(TFT_WHITE, TFT_BLACK);
       tft.setTextSize(1);
       // 时间（上行）
@@ -1088,7 +1168,9 @@ void handleButtons() {
         if (menuIndex == 0) {
           Serial.println("[Menu] Enter Weather");
           currentState = STATE_WEATHER;
-          fetchAllWeather();
+          if (weatherDirty || !weatherCache[currentCity].valid) {
+            fetchAllWeather();
+          }
           showWeather();
         } else if (menuIndex == 1) {
           Serial.println("[Menu] Enter WiFi Info");
@@ -1123,6 +1205,7 @@ void handleButtons() {
         server.stop();
         WiFi.mode(WIFI_STA);
         WiFi.begin(wifiSsid.c_str(), wifiPassword.c_str());
+        lastWifiReconnectAttempt = millis();
         int retry = 0;
         while (WiFi.status() != WL_CONNECTED && retry < 20) {
           delay(500); retry++;
@@ -1147,6 +1230,10 @@ void handleButtons() {
         currentState = STATE_MENU;
         server.stop();
         WiFi.mode(WIFI_STA);
+        if (wifiSsid.length() > 0) {
+          WiFi.begin(wifiSsid.c_str(), wifiPassword.c_str());
+          lastWifiReconnectAttempt = millis();
+        }
         showMenu();
       } else if (currentState != STATE_MENU) {
         Serial.println("[Menu] Back to menu");
