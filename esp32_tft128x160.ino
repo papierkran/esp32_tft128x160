@@ -1233,6 +1233,11 @@ unsigned long tetrisScore = 0;
 unsigned long tetrisLastDrop = 0;
 bool tetrisGameOver = false;
 
+// K3 短按旋转 / 长按快速下落
+bool tetrisRotLong = false;
+unsigned long tetrisRotDownAt = 0;
+unsigned long tetrisSoftDropAt = 0;
+
 GameKey tetrisKeyLeft = {false, false, 0, false, 0};
 GameKey tetrisKeyRight = {false, false, 0, false, 0};
 GameKey tetrisKeyRot = {false, false, 0, false, 0};
@@ -1248,6 +1253,9 @@ void resetTetrisKeys() {
   tetrisKeyRight = newGameKey();
   tetrisKeyRot = newGameKey();
   tetrisKeyBack = newGameKey();
+  tetrisRotLong = false;
+  tetrisRotDownAt = 0;
+  tetrisSoftDropAt = 0;
 }
 
 bool pollTetrisKey(int pin, GameKey &k, unsigned long now) {
@@ -1354,6 +1362,27 @@ void drawTetrisStats() {
   }
 }
 
+// 紧凑混排：ASCII 按 6px 步进，给右侧按键提示节省宽度
+void drawCompactCN(int x, int y, const char* str, uint16_t fg, uint16_t bg) {
+  while (*str) {
+    uint8_t c = (uint8_t)*str;
+    if (c < 0x80) {
+      tft.setTextColor(fg, bg);
+      tft.setTextSize(1);
+      tft.drawChar(x, y + 4, *str, fg, bg, 1);
+      x += 6;
+      str++;
+    } else {
+      int len = ((c & 0xE0) == 0xC0) ? 2 : 3;
+      char buf[4] = {0, 0, 0, 0};
+      for (int i = 0; i < len && str[i]; i++) buf[i] = str[i];
+      drawCN(x, y, buf, fg, bg, 1);
+      x += 16;
+      str += len;
+    }
+  }
+}
+
 void drawTetrisScreen() {
   tft.fillScreen(TFT_BLACK);
 
@@ -1367,8 +1396,8 @@ void drawTetrisScreen() {
   drawCN(68, 26, "得分", UI_LABEL, TFT_BLACK);
   drawCN(68, 44, "行数", UI_LABEL, TFT_BLACK);
   drawCN(68, 62, "下一个", UI_LABEL, TFT_BLACK);
-  drawCN(76, 88, "K1左 K2右", UI_LABEL, TFT_BLACK);
-  drawCN(76, 106, "K3转 K4退", UI_LABEL, TFT_BLACK);
+  drawCompactCN(70, 88, "K1左K2右K4退", UI_LABEL, TFT_BLACK);
+  drawCompactCN(71, 106, "K3转 长按落", UI_LABEL, TFT_BLACK);
 }
 
 void drawTetrisGameOver() {
@@ -1490,6 +1519,18 @@ void updateTetris() {
   }
 }
 
+void tetrisSoftDrop() {
+  if (tetrisGameOver) return;
+  uint16_t mask = TETRIS_SHAPES[tetrisPiece][tetrisRot];
+  if (!tetrisCollides(mask, tetrisX, tetrisY + 1)) {
+    tetrisY++;
+    tetrisLastDrop = millis();  // 避免普通重力紧接着再落一格
+    drawTetrisField();
+  } else {
+    tetrisLockPiece();
+  }
+}
+
 void startTetris() {
   currentState = STATE_GAME;
   memset(tetrisBoard, 0, sizeof(tetrisBoard));
@@ -1537,8 +1578,16 @@ void handleGameInput() {
     return;
   }
 
+  if (okPressed) {
+    tetrisRotDownAt = now;
+    tetrisRotLong = false;
+  }
+
   if (tetrisGameOver) {
     if (okPressed) {
+      // 用“已长按”标记占住松手事件，避免重开后松手还转一次
+      tetrisRotLong = true;
+      tetrisSoftDropAt = now;
       Serial.println("[Game] Restart");
       startTetris();
     }
@@ -1565,7 +1614,17 @@ void handleGameInput() {
     tetrisKeyRight.nextRepeat = now + 110;
   }
 
-  if (okPressed) {
+  // K3：短按（<300ms 松手）旋转；按住超过 300ms 进入快速下落
+  if (ok) {
+    if (!tetrisRotLong && now - tetrisRotDownAt >= 300) {
+      tetrisRotLong = true;
+      tetrisSoftDropAt = now - 45;
+    }
+    if (tetrisRotLong && now - tetrisSoftDropAt >= 45) {
+      tetrisSoftDropAt = now;
+      tetrisSoftDrop();
+    }
+  } else if (tetrisKeyRot.prev && !tetrisRotLong) {
     tetrisRotate();
   }
 
