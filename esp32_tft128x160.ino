@@ -132,9 +132,10 @@ void drawCN(int x, int y, const char* str, uint16_t fg, uint16_t bg, int scale =
   while (*str) {
     uint8_t c = *str;
     if (c < 0x80) {
+      // ASCII 字符只有 8px 高：按所在行高垂直居中，避免与 16px 汉字顶部对齐
       tft.setTextColor(fg, bg);
       tft.setTextSize(1);
-      tft.drawChar(x, y, c, fg, bg, 1);
+      tft.drawChar(x, y + (16 * scale - 8) / 2, c, fg, bg, 1);
       x += 8 * scale;
       str++;
     } else {
@@ -364,6 +365,32 @@ void drawPageHeader(const char *title) {
   drawCenteredCN(4, title, UI_TITLE, UI_HEADER, 1);
 }
 
+// 底部小字提示（ASCII，默认字体）
+void drawFooterText(const String &text) {
+  tft.setTextColor(UI_LABEL, TFT_BLACK);
+  tft.setTextSize(1);
+  int x = (160 - (int)text.length() * 6) / 2;
+  if (x < 0) x = 0;
+  tft.setCursor(x, 120);
+  tft.print(text);
+}
+
+// 网址胶囊条（12px 高，底部留给操作提示）
+void drawUrlPill(const String &url, int y) {
+  int textW = url.length() * 6;
+  int w = textW + 12;
+  if (w > 158) w = 158;
+  int x = (160 - w) / 2;
+  int textX = (160 - textW) / 2;
+  if (textX < 3) textX = 3;
+  tft.fillRoundRect(x, y, w, 12, 3, UI_CARD);
+  tft.drawRoundRect(x, y, w, 12, 3, UI_ACCENT);
+  tft.setTextColor(UI_TEMP, UI_CARD);
+  tft.setTextSize(1);
+  tft.setCursor(textX, y + 2);
+  tft.print(url);
+}
+
 // 温度保留整数显示，让不同城市字号统一
 String formatTemperature(const String &raw) {
   if (raw.length() == 0) return raw;
@@ -459,6 +486,84 @@ uint16_t weatherTextColor(const String &w) {
   if (w.indexOf("雾") >= 0 || w.indexOf("霾") >= 0 || w.indexOf("霭") >= 0 ||
       w.indexOf("尘") >= 0 || w.indexOf("沙") >= 0) return UI_DUST;
   return TFT_WHITE;
+}
+
+// 圆角卡片底框
+void drawCardFrame(int x, int y, int w, int h,
+                   uint16_t bg = UI_CARD, uint16_t border = UI_GRID, int radius = 5) {
+  tft.fillRoundRect(x, y, w, h, radius, bg);
+  tft.drawRoundRect(x, y, w, h, radius, border);
+}
+
+// 底部操作提示（16px 高，放在 y=112 刚好贴到底部）
+void drawFooterHint(const char *text) {
+  drawCenteredCN(112, text, UI_LABEL, TFT_BLACK, 1);
+}
+
+bool hasNonAscii(const String &s) {
+  for (size_t i = 0; i < s.length(); i++) {
+    if ((uint8_t)s[i] >= 0x80) return true;
+  }
+  return false;
+}
+
+// 默认字体（ASCII 6px 宽）截断，超长时末尾显示 ".."
+String fitAsciiText(const String &s, int maxChars) {
+  if ((int)s.length() <= maxChars) return s;
+  if (maxChars <= 2) return s.substring(0, maxChars);
+  return s.substring(0, maxChars - 2) + "..";
+}
+
+// 点阵字体（ASCII 8px、汉字 16px）按宽度截断，超长时末尾显示 ".."
+String fitCNText(const String &s, int maxWidth) {
+  String clipped = clipTextCN(s, maxWidth, 1);
+  if (clipped.length() == s.length()) return s;
+  if (maxWidth >= 24) {
+    String base = clipTextCN(s, maxWidth - 16, 1);
+    if (base.length() > 0) return base + "..";
+  }
+  return clipped;
+}
+
+// 在卡片的 16px 行内绘制值：纯 ASCII 用默认字体，含中文用点阵字库
+void drawCardValue(int x, int rowY, const String &value, int maxWidth,
+                   uint16_t color = UI_VALUE, uint16_t bg = UI_CARD) {
+  if (hasNonAscii(value)) {
+    String show = fitCNText(value, maxWidth);
+    drawCN(x, rowY, show.c_str(), color, bg, 1);
+  } else {
+    String show = fitAsciiText(value, maxWidth / 6);
+    tft.setTextColor(color, bg);
+    tft.setTextSize(1);
+    tft.setCursor(x, rowY + 4);
+    tft.print(show);
+  }
+}
+
+// 在 16px 高的行内水平居中绘制文本（启动页 SSID 等）
+void drawCenteredValue(int rowY, const String &value, uint16_t fg, uint16_t bg) {
+  if (hasNonAscii(value)) {
+    String show = fitCNText(value, 144);
+    int x = (160 - textWidthCN(show.c_str(), 1)) / 2;
+    if (x < 0) x = 0;
+    drawCN(x, rowY, show.c_str(), fg, bg, 1);
+  } else {
+    String show = fitAsciiText(value, 24);
+    tft.setTextColor(fg, bg);
+    tft.setTextSize(1);
+    int x = (160 - (int)show.length() * 6) / 2;
+    if (x < 0) x = 0;
+    tft.setCursor(x, rowY + 4);
+    tft.print(show);
+  }
+}
+
+// 启动/连接状态页：统一标题栏 + 居中大号状态 + SSID
+void drawBootStatus(const char *status, uint16_t color, const String &sub) {
+  tft.fillScreen(TFT_BLACK);
+  drawPageHeader("天气屏");
+  drawCenteredCN(44, status, color, TFT_BLACK, 2);
+  if (sub.length() > 0) drawCenteredValue(88, sub, TFT_WHITE, TFT_BLACK);
 }
 
 void sendHttp(WiFiClient &client, const String &html, const String &status = "200 OK") {
@@ -752,17 +857,24 @@ h2{color:#4CAF50}p{font-size:18px}</style>
 // ========== 主菜单 ==========
 void showMenu() {
   tft.fillScreen(TFT_BLACK);
-  drawCN(50, 5, "功能", TFT_CYAN, TFT_BLACK);
+  drawPageHeader("菜单");
 
   for (int i = 0; i < menuCount; i++) {
-    int y = 35 + i * 30;
-    if (i == menuIndex) {
-      tft.fillRect(0, y - 2, 160, 22, TFT_DARKGREY);
-      drawCN(40, y, menuItems[i], TFT_YELLOW, TFT_DARKGREY);
-    } else {
-      drawCN(40, y, menuItems[i], TFT_WHITE, TFT_BLACK);
+    int y = 28 + i * 29;
+    bool selected = (i == menuIndex);
+    uint16_t bg = selected ? UI_SELECT : UI_CARD;
+    uint16_t border = selected ? UI_ACCENT : UI_GRID;
+    uint16_t fg = selected ? UI_TEMP : TFT_WHITE;
+
+    drawCardFrame(6, y, 148, 22, bg, border, 5);
+    if (selected) {
+      tft.fillRect(12, y + 5, 3, 12, UI_TITLE);
     }
+    int tx = (160 - textWidthCN(menuItems[i], 1)) / 2;
+    drawCN(tx, y + 3, menuItems[i], fg, bg, 1);
   }
+
+  drawFooterHint("K1/K2选择  K3确定");
 }
 
 bool fetchWeather(const char* city, int index) {
@@ -957,54 +1069,75 @@ void showWeather() {
   drawValue16(90 + (64 - windDirW) / 2, 108, windDirShow, UI_VALUE, UI_CARD);
 }
 
-void showWifiInfo() {
-  tft.fillScreen(TFT_BLACK);
-
-  drawCN(50, 3, "WiFi", TFT_CYAN, TFT_BLACK);
-  drawCN(98, 3, "信息", TFT_CYAN, TFT_BLACK);
-  tft.drawFastHLine(0, 22, 160, TFT_DARKGREY);
-
-  drawCN(2, 28, "名称", TFT_WHITE, TFT_BLACK);
-  tft.setTextColor(TFT_GREEN, TFT_BLACK);
+void drawWifiInfoClock() {
+  tft.fillRect(8, 115, 56, 10, TFT_BLACK);
   tft.setTextSize(1);
-  tft.setCursor(36, 30);
-  tft.print(WiFi.SSID().c_str());
-
-  drawCN(2, 44, "密码", TFT_WHITE, TFT_BLACK);
-  tft.setTextColor(TFT_GREEN, TFT_BLACK);
-  tft.setCursor(36, 46);
-  tft.print(wifiPassword);
-
-  drawCN(2, 60, "地址", TFT_WHITE, TFT_BLACK);
-  tft.setTextColor(TFT_GREEN, TFT_BLACK);
-  tft.setCursor(36, 62);
-  tft.print(WiFi.localIP().toString());
-
-  drawCN(2, 76, "信号", TFT_WHITE, TFT_BLACK);
-  int rssi = WiFi.RSSI();
-  tft.setTextColor(TFT_GREEN, TFT_BLACK);
-  tft.setCursor(36, 78);
-  tft.print(rssi);
-  tft.print("dBm ");
-  if (rssi > -50) { drawCN(100, 76, "强", TFT_GREEN, TFT_BLACK); }
-  else if (rssi > -70) { drawCN(100, 76, "中", TFT_YELLOW, TFT_BLACK); }
-  else { drawCN(100, 76, "弱", TFT_RED, TFT_BLACK); }
-
-  tft.drawFastHLine(0, 92, 160, TFT_DARKGREY);
-
-  drawCN(2, 96, "时间", TFT_WHITE, TFT_BLACK);
+  tft.setTextColor(UI_TITLE, TFT_BLACK);
   struct tm timeinfo;
   if (getLocalTime(&timeinfo, 10)) {
-    tft.setTextColor(TFT_YELLOW, TFT_BLACK);
-    tft.setTextSize(2);
-    tft.setCursor(36, 96);
-    tft.printf("%02d:%02d:%02d", timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec);
+    char buf[9];
+    snprintf(buf, sizeof(buf), "%02d:%02d:%02d",
+             timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec);
+    tft.setCursor(10, 116);
+    tft.print(buf);
+  } else {
+    tft.setCursor(10, 116);
+    tft.print("--:--:--");
+  }
+}
+
+void showWifiInfo() {
+  tft.fillScreen(TFT_BLACK);
+  drawPageHeader("WiFi信息");
+  drawCardFrame(4, 27, 152, 74, UI_CARD, UI_GRID, 6);
+
+  const int labelX = 10;
+  const int valueX = 44;
+  const int valueW = 106;
+  const int row1 = 29, row2 = 47, row3 = 65, row4 = 83;
+
+  drawCN(labelX, row1, "名称", UI_LABEL, UI_CARD);
+  String ssid = WiFi.SSID();
+  if (ssid.length() == 0) ssid = "--";
+  drawCardValue(valueX, row1, ssid, valueW, UI_VALUE);
+
+  drawCN(labelX, row2, "密码", UI_LABEL, UI_CARD);
+  String passShow = (wifiPassword.length() > 0) ? wifiPassword : String("--");
+  drawCardValue(valueX, row2, passShow, valueW, UI_VALUE);
+
+  drawCN(labelX, row3, "地址", UI_LABEL, UI_CARD);
+  drawCardValue(valueX, row3, WiFi.localIP().toString(), valueW, UI_VALUE);
+
+  // 行间细分隔线
+  tft.drawFastHLine(10, 46, 140, UI_GRID);
+  tft.drawFastHLine(10, 64, 140, UI_GRID);
+  tft.drawFastHLine(10, 82, 140, UI_GRID);
+
+  drawCN(labelX, row4, "信号", UI_LABEL, UI_CARD);
+  int rssi = WiFi.RSSI();
+  String level;
+  uint16_t levelColor;
+  int bars;
+  if (rssi > -50) {
+    level = "强"; levelColor = UI_VALUE; bars = 4;
+  } else if (rssi > -70) {
+    level = "中"; levelColor = UI_TEMP; bars = (rssi > -60) ? 3 : 2;
+  } else {
+    level = "弱"; levelColor = TFT_RED; bars = 1;
+  }
+  tft.setTextColor(UI_VALUE, UI_CARD);
+  tft.setTextSize(1);
+  tft.setCursor(valueX, row4 + 4);
+  tft.print(String(rssi) + "dBm");
+  drawCN(102, row4, level.c_str(), levelColor, UI_CARD);
+  // 4 格信号柱，由短到长
+  for (int i = 0; i < 4; i++) {
+    int h = 4 + i * 3;
+    tft.fillRect(124 + i * 6, 99 - h, 4, h, (i < bars) ? levelColor : UI_GRID);
   }
 
-  tft.setTextColor(TFT_DARKGREY, TFT_BLACK);
-  tft.setTextSize(1);
-  tft.setCursor(2, 120);
-  tft.print("K4:Back");
+  drawWifiInfoClock();
+  drawCN(160 - 8 - textWidthCN("K4 返回"), 112, "K4 返回", UI_LABEL, TFT_BLACK, 1);
 }
 
 // ========== AP配网页面 ==========
@@ -1017,75 +1150,33 @@ void startAPConfig() {
   Serial.println("Web server started");
 }
 
-void showAPConfigPage() {
+// 配网 / 城市热点共用版式：顶部热点信息卡片 + 中文步骤 + 网址胶囊条
+void drawHotspotPage(const char *title, const String &apName, const String &url) {
   tft.fillScreen(TFT_BLACK);
-  drawCN(50, 3, "WiFi", TFT_CYAN, TFT_BLACK);
-  drawCN(98, 3, "配网", TFT_CYAN, TFT_BLACK);
-  tft.drawFastHLine(0, 22, 160, TFT_DARKGREY);
+  drawPageHeader(title);
 
-  drawCN(2, 28, "连接", TFT_WHITE, TFT_BLACK);
-  tft.setTextColor(TFT_GREEN, TFT_BLACK);
-  tft.setTextSize(1);
-  tft.setCursor(36, 30);
-  tft.print("ESP32");
+  drawCardFrame(4, 26, 152, 37, UI_CARD, UI_GRID, 6);
 
-  drawCN(2, 48, "地址", TFT_WHITE, TFT_BLACK);
-  tft.setTextColor(TFT_GREEN, TFT_BLACK);
-  tft.setCursor(36, 50);
-  tft.print(WiFi.softAPIP().toString());
+  drawCN(10, 28, "热点", UI_LABEL, UI_CARD);
+  drawCardValue(44, 28, apName, 60, UI_VALUE);
+  drawCN(114, 28, "开放", UI_TEMP, UI_CARD);
 
-  tft.drawFastHLine(0, 70, 160, TFT_DARKGREY);
+  drawCN(10, 45, "地址", UI_LABEL, UI_CARD);
+  drawCardValue(44, 45, WiFi.softAPIP().toString(), 100, UI_VALUE);
 
-  drawCN(2, 76, "功能", TFT_WHITE, TFT_BLACK);
-  tft.setTextColor(TFT_DARKGREY, TFT_BLACK);
-  tft.setTextSize(1);
-  tft.setCursor(2, 92);
-  tft.print("1. Phone connect ESP32");
-  tft.setCursor(2, 104);
-  tft.print("2. Open browser, visit:");
-  tft.setTextColor(TFT_YELLOW, TFT_BLACK);
-  tft.setCursor(2, 116);
-  tft.print("http://192.168.4.1");
+  drawCenteredCN(65, "手机连接热点", TFT_WHITE, TFT_BLACK);
+  drawCenteredCN(82, "浏览器访问", TFT_WHITE, TFT_BLACK);
+  drawUrlPill(url, 99);
+  drawFooterHint("K4 返回");
+}
 
-  tft.setTextColor(TFT_DARKGREY, TFT_BLACK);
-  tft.setCursor(2, 120);
-  tft.print("K4:Back");
+void showAPConfigPage() {
+  drawHotspotPage("WiFi配网", "ESP32", "http://" + WiFi.softAPIP().toString());
 }
 
 // ========== 城市选择热点页面 ==========
 void showCityHotspotPage() {
-  tft.fillScreen(TFT_BLACK);
-  drawCN(30, 3, "城市", TFT_CYAN, TFT_BLACK);
-  drawCN(78, 3, "选择", TFT_CYAN, TFT_BLACK);
-  tft.drawFastHLine(0, 22, 160, TFT_DARKGREY);
-
-  drawCN(2, 28, "连接", TFT_WHITE, TFT_BLACK);
-  tft.setTextColor(TFT_GREEN, TFT_BLACK);
-  tft.setTextSize(1);
-  tft.setCursor(36, 30);
-  tft.print("ESP32-City");
-
-  drawCN(2, 48, "地址", TFT_WHITE, TFT_BLACK);
-  tft.setTextColor(TFT_GREEN, TFT_BLACK);
-  tft.setCursor(36, 50);
-  tft.print(WiFi.softAPIP().toString());
-
-  tft.drawFastHLine(0, 70, 160, TFT_DARKGREY);
-
-  drawCN(2, 76, "功能", TFT_WHITE, TFT_BLACK);
-  tft.setTextColor(TFT_DARKGREY, TFT_BLACK);
-  tft.setTextSize(1);
-  tft.setCursor(2, 92);
-  tft.print("1. Phone connect ESP32-City");
-  tft.setCursor(2, 102);
-  tft.print("2. Open browser, visit:");
-  tft.setTextColor(TFT_YELLOW, TFT_BLACK);
-  tft.setCursor(2, 112);
-  tft.print("http://192.168.4.1/cities");
-
-  tft.setTextColor(TFT_DARKGREY, TFT_BLACK);
-  tft.setCursor(2, 120);
-  tft.print("K4:Back");
+  drawHotspotPage("城市选择", "ESP32-City", "http://" + WiFi.softAPIP().toString() + "/cities");
 }
 
 // ========== setup ==========
@@ -1126,11 +1217,7 @@ void setup() {
   loadCityConfig();
 
   if (wifiSsid.length() > 0) {
-    drawCN(5, 10, "正在连接", TFT_WHITE, TFT_BLACK);
-    tft.setTextColor(TFT_GREEN, TFT_BLACK);
-    tft.setTextSize(1);
-    tft.setCursor(5, 30);
-    tft.print(wifiSsid);
+    drawBootStatus("正在连接", UI_TITLE, wifiSsid);
 
     WiFi.begin(wifiSsid.c_str(), wifiPassword.c_str());
     Serial.println("Connecting to: " + wifiSsid);
@@ -1144,29 +1231,26 @@ void setup() {
     Serial.println("WiFi status: " + String(WiFi.status()));
 
     if (WiFi.status() == WL_CONNECTED) {
-      drawCN(5, 50, "WiFi", TFT_GREEN, TFT_BLACK);
-      tft.setCursor(37, 52);
-      tft.print("OK!");
-      delay(500);
+      drawBootStatus("连接成功", UI_VALUE, wifiSsid);
+      delay(600);
 
       configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
       currentState = STATE_WEATHER;
       fetchAllWeather();
       showWeather();
     } else {
-      drawCN(5, 50, "连接", TFT_RED, TFT_BLACK);
-      drawCN(37, 50, "失败", TFT_RED, TFT_BLACK);
-      delay(1000);
+      drawBootStatus("连接失败", TFT_RED, wifiSsid);
+      delay(1200);
 
       currentState = STATE_AP_CONFIG;
       startAPConfig();
       showAPConfigPage();
     }
   } else {
-    drawCN(5, 20, "首次", TFT_YELLOW, TFT_BLACK);
-    drawCN(37, 20, "使用", TFT_YELLOW, TFT_BLACK);
-    drawCN(5, 40, "请先", TFT_WHITE, TFT_BLACK);
-    drawCN(37, 40, "配网", TFT_WHITE, TFT_BLACK);
+    tft.fillScreen(TFT_BLACK);
+    drawPageHeader("天气屏");
+    drawCenteredCN(42, "首次使用", UI_TEMP, TFT_BLACK, 2);
+    drawCenteredCN(82, "请先配网", TFT_WHITE, TFT_BLACK, 2);
     delay(1500);
 
     currentState = STATE_AP_CONFIG;
@@ -1227,7 +1311,7 @@ void loop() {
   }
 
   if (currentState == STATE_WIFI_INFO && millis() - lastWifiRefresh > WIFI_REFRESH_INTERVAL) {
-    showWifiInfo();
+    drawWifiInfoClock();
     lastWifiRefresh = millis();
   }
 
@@ -1328,7 +1412,8 @@ void handleButtons() {
             Serial.print("[LED] ");
             Serial.println(ledOff ? "OFF" : "ON");
             tft.fillScreen(TFT_BLACK);
-            drawCN(30, 50, ledOff ? "灯已关闭" : "灯已开启", ledOff ? TFT_RED : TFT_GREEN, TFT_BLACK);
+            drawCenteredCN(48, ledOff ? "灯已关闭" : "灯已开启",
+                           ledOff ? TFT_RED : UI_VALUE, TFT_BLACK, 2);
             delay(1000);
             if (currentState == STATE_MENU) showMenu();
             else if (currentState == STATE_WIFI_INFO) showWifiInfo();
@@ -1360,6 +1445,7 @@ void handleButtons() {
           Serial.println("[Menu] Enter WiFi Info");
           currentState = STATE_WIFI_INFO;
           showWifiInfo();
+          lastWifiRefresh = millis();
         } else if (menuIndex == 2) {
           Serial.println("[Menu] Enter AP Config");
           currentState = STATE_AP_CONFIG;
@@ -1402,9 +1488,8 @@ void handleButtons() {
           if (millis() - pressStart > 2000) {
             Serial.println("[System] Clearing WiFi config...");
             clearWifiConfig();
-            tft.fillScreen(TFT_RED);
-            drawCN(10, 50, "清除", TFT_WHITE, TFT_RED);
-            drawCN(42, 50, "成功", TFT_WHITE, TFT_RED);
+            tft.fillScreen(TFT_BLACK);
+            drawCenteredCN(48, "清除成功", UI_VALUE, TFT_BLACK, 2);
             delay(1000);
             ESP.restart();
           }
@@ -1428,8 +1513,8 @@ void handleButtons() {
         while (digitalRead(BTN_BACK) == LOW) {
           if (millis() - pressStart > 2000) {
             Serial.println("[System] Restarting...");
-            tft.fillScreen(TFT_RED);
-            drawCN(20, 50, "重启中", TFT_WHITE, TFT_RED);
+            tft.fillScreen(TFT_BLACK);
+            drawCenteredCN(48, "重启中", UI_TEMP, TFT_BLACK, 2);
             delay(500);
             ESP.restart();
           }
