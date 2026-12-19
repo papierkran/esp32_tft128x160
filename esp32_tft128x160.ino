@@ -688,6 +688,17 @@ void fetchAllWeather() {
   weatherRefreshDone = -1;
 }
 
+// 右上角时间/日期（2 倍字号，右对齐）
+void drawWeatherClock(const struct tm &timeinfo) {
+  tft.setTextSize(2);
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.setCursor(100, 2);
+  tft.printf("%02d:%02d", timeinfo.tm_hour, timeinfo.tm_min);
+  tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+  tft.setCursor(100, 20);
+  tft.printf("%02d/%02d", timeinfo.tm_mon + 1, timeinfo.tm_mday);
+}
+
 void showWeather() {
   tft.fillScreen(TFT_BLACK);
 
@@ -699,18 +710,18 @@ void showWeather() {
 
   // === 顶部标题栏 ===
   tft.fillRect(0, 0, 160, 38, TFT_BLACK);
-  drawCN(4, 5, userCities[currentCity].c_str(), TFT_CYAN, TFT_BLACK, 2);
+  // 城市名最多占左侧约 96px：3 字以内用 2 倍字（3 字从 x=2 开始刚好避开右侧时钟），更长的用 1 倍字
+  String cityName = userCities[currentCity];
+  int cityChars = utf8CharCount(cityName);
+  int cityScale = (cityChars <= 3) ? 2 : 1;
+  int cityX = (cityChars <= 2) ? 4 : 2;
+  int cityY = (cityScale == 2) ? 4 : 11;
+  String cityShow = (cityChars <= (cityScale == 2 ? 3 : 5)) ? cityName : utf8Truncate(cityName, 5);
+  drawCN(cityX, cityY, cityShow.c_str(), TFT_CYAN, TFT_BLACK, cityScale);
 
   struct tm timeinfo;
   if (getLocalTime(&timeinfo, 10)) {
-    tft.setTextColor(TFT_WHITE, TFT_BLACK);
-    tft.setTextSize(1);
-    // 时间（上行）
-    tft.setCursor(130, 5);
-    tft.printf("%02d:%02d", timeinfo.tm_hour, timeinfo.tm_min);
-    // 日期（下行）
-    tft.setCursor(130, 17);
-    tft.printf("%02d/%02d", timeinfo.tm_mon + 1, timeinfo.tm_mday);
+    drawWeatherClock(timeinfo);
   }
 
   // === 分隔线 ===
@@ -1043,14 +1054,7 @@ void loop() {
   if (currentState == STATE_WEATHER && millis() - lastTimeRefresh > TIME_REFRESH_INTERVAL) {
     struct tm timeinfo;
     if (getLocalTime(&timeinfo, 10)) {
-      tft.setTextColor(TFT_WHITE, TFT_BLACK);
-      tft.setTextSize(1);
-      // 时间（上行）
-      tft.setCursor(130, 5);
-      tft.printf("%02d:%02d", timeinfo.tm_hour, timeinfo.tm_min);
-      // 日期（下行）
-      tft.setCursor(130, 17);
-      tft.printf("%02d/%02d", timeinfo.tm_mon + 1, timeinfo.tm_mday);
+      drawWeatherClock(timeinfo);
     }
     lastTimeRefresh = millis();
   }
